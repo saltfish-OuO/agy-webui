@@ -3510,10 +3510,16 @@ def make_handler(
         }
 
     def _post_config(b: dict[str, Any]) -> Any:
+        if "configId" not in b or "value" not in b:
+            return {"ok": False, "error": "Missing configId or value"}, 400
+        cid, val = str(b["configId"]), str(b["value"])
+        if str(b.get("workbench") or "").strip().lower() == "claude" and not b.get("sessionId"):
+            if cid in ("model", "effort", "permission_mode"):
+                return bridge.claude_code.set_default_config(cid, val)
+            return {"ok": True, "configOptions": bridge.claude_code.build_config_options(None)}
         session_id = b.get("sessionId") or bridge.current_session_id
         if not session_id:
             return {"ok": False, "error": "No active session"}, 400
-        cid, val = str(b["configId"]), str(b["value"])
         if is_local_session_id(session_id):
             if cid in ("model", "thought_level", "local_mode"):
                 return bridge.local_llm.set_session_config(session_id, cid, val)

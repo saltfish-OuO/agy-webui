@@ -1656,7 +1656,7 @@
 <script src="/static/starfield.js?v=20261213m13"></script>
 <script src="/static/personas.js?v=20261201b"></script>
 <script src="/static/radar_scheduler_panel.js?v=20261208b"></script>
-<script src="/static/v05_panels.js?v=20261219b"></script>
+<script src="/static/v05_panels.js?v=20261220a"></script>
 <script src="/static/analytics.js?v=20261219a"></script>
 <script src="/static/file_preview_studio.js?v=20261219d"></script>
 <script src="/static/ops.js"></script>
@@ -1691,8 +1691,10 @@ const LS = {
   LAST_SESSION: "agy_webui_last_session",
   LAST_CLAUDE_SESSION: "agy_webui_last_claude_session",
   CWD: "agy_webui_cwd",
+  CLAUDE_CWD: "agy_webui_claude_cwd",
   SIDEBAR_COLLAPSED: "agy_webui_sidebar_collapsed",
   PREF_PREFIX: "agy_webui_pref_",
+  CLAUDE_PREF_PREFIX: "agy_webui_claude_pref_",
 };
 
 const state = {
@@ -3684,17 +3686,34 @@ function renderConfigOptions(opts) {
           await window.V07.patchSettings({ autoApprove: false });
         }
       }
-      if (opt.id === "model" && window.V07 && window.V07.handleModelChange) {
+      if (opt.id === "model" && getWorkbenchMode() !== "claude" && !isClaudeSession(state.sessionId) && window.V07 && window.V07.handleModelChange) {
         const prev = prevVal;
         await window.V07.handleModelChange(sel, opt, prev);
         prevVal = sel.value;
         return;
       }
       prevVal = sel.value;
-      localStorage.setItem(LS.PREF_PREFIX + opt.id, sel.value);
-      if (!state.sessionId) return;
+      const prefPrefix = (getWorkbenchMode() === "claude" || isClaudeSession(state.sessionId))
+        ? LS.CLAUDE_PREF_PREFIX
+        : LS.PREF_PREFIX;
+      localStorage.setItem(prefPrefix + opt.id, sel.value);
+      if (!state.sessionId) {
+        if (getWorkbenchMode() === "claude") {
+          try {
+            const r = await api("/api/config", { workbench: "claude", configId: opt.id, value: sel.value });
+            if (r.configOptions) {
+              state.claudeDefaultConfig = r.configOptions;
+              renderConfigOptions(r.configOptions);
+            }
+          } catch {}
+        }
+        return;
+      }
       const r = await api("/api/config", { sessionId: state.sessionId, configId: opt.id, value: sel.value });
       if (r.configOptions) renderConfigOptions(r.configOptions);
+      if (opt.id === "model" && isClaudeSession(state.sessionId) && window.V05?.loadSessionsTree) {
+        window.V05.loadSessionsTree().catch(() => {});
+      }
     };
     bar.appendChild(sel);
   }
@@ -3702,9 +3721,12 @@ function renderConfigOptions(opts) {
 
 async function applySavedPrefs() {
   if (!state.sessionId) return;
+  const prefPrefix = (getWorkbenchMode() === "claude" || isClaudeSession(state.sessionId))
+    ? LS.CLAUDE_PREF_PREFIX
+    : LS.PREF_PREFIX;
   for (const opt of state.configOptions) {
     if (opt.type !== "select") continue;
-    const saved = localStorage.getItem(LS.PREF_PREFIX + opt.id);
+    const saved = localStorage.getItem(prefPrefix + opt.id);
     if (saved && saved !== opt.currentValue && (opt.options || []).some((o) => o.value === saved)) {
       try {
         const r = await api("/api/config", { sessionId: state.sessionId, configId: opt.id, value: saved });
@@ -3801,6 +3823,7 @@ async function newClaudeSession() {
   clearReplyTarget();
   if (window.V05?.switchView) window.V05.switchView("chat");
   const cwd = $("cwdInput")?.value?.trim() || "";
+  if (cwd) localStorage.setItem(LS.CLAUDE_CWD, cwd);
   $("chat").innerHTML = "";
   state.activeAiMsg = null;
   state.activeUserMsg = null;
@@ -5402,7 +5425,9 @@ window.markActiveToolAutoApproved = (p) => {
   } catch (e) {
     log("[status] " + (e?.message || e));
   }
-  const savedCwd = localStorage.getItem(LS.CWD);
+  const savedCwd = state.workbenchMode === "claude"
+    ? (localStorage.getItem(LS.CLAUDE_CWD) || localStorage.getItem(LS.CWD))
+    : localStorage.getItem(LS.CWD);
   $("cwdInput").value = savedCwd || st.defaultCwd || "";
   initPrivacyMaskToggles();
   applyStatusSnapshot(st, false);
