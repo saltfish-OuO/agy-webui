@@ -829,6 +829,7 @@ class ClaudeCodeEngine:
         self.chats_dir.mkdir(parents=True, exist_ok=True)
         self._claude_projects_dir = Path(claude_projects_dir) if claude_projects_dir is not None else _default_claude_projects_dir()
         self._hidden_cli_path = self.chats_dir / "_hidden_cli.json"
+        self._prefs_path = self.chats_dir / "_prefs.json"
         self.default_cwd = default_cwd or str(Path.cwd())
         self._broadcast = broadcast_fn or (lambda _ev, _payload: None)
         self._pool_changed = pool_changed_fn or (lambda: None)
@@ -1223,6 +1224,59 @@ class ClaudeCodeEngine:
         item = self._cli_index.get(session_id)
         return dict(item) if item is not None else None
 
+    def _load_prefs_locked(self) -> dict[str, str]:
+        if not self._prefs_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self._prefs_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
+        except Exception:
+            pass
+        return {}
+
+    def _save_prefs_locked(self, prefs: dict[str, str]) -> None:
+        atomic_write_text(self._prefs_path, json.dumps(prefs, ensure_ascii=False, indent=2))
+
+    def _update_pref_locked(self, config_id: str, value: str) -> None:
+        prefs = self._load_prefs_locked()
+        changed = False
+        if config_id == "model" and value in _VALID_MODELS:
+            if prefs.get("model") != value:
+                prefs["model"] = value
+                changed = True
+        elif config_id == "effort" and value in _VALID_EFFORTS:
+            if prefs.get("effort") != value:
+                prefs["effort"] = value
+                changed = True
+        elif config_id == "permission_mode" and value in _allowed_perm_modes():
+            if prefs.get("permissionMode") != value:
+                prefs["permissionMode"] = value
+                changed = True
+        if changed:
+            try:
+                self._save_prefs_locked(prefs)
+            except OSError:
+                pass
+
+    def _effective_prefs_locked(self) -> dict[str, str]:
+        raw = self._load_prefs_locked()
+        model = raw.get("model", "default")
+        if model not in _VALID_MODELS:
+            model = "default"
+        effort = raw.get("effort", "default")
+        if effort not in _VALID_EFFORTS:
+            effort = "default"
+        perm = raw.get("permissionMode", "plan")
+        if perm not in _allowed_perm_modes():
+            perm = "plan"
+        return {"model": model, "effort": effort, "permissionMode": perm}
+
+    def set_default_config(self, config_id: str, value: str) -> dict[str, Any]:
+        with self._lock:
+            self._update_pref_locked(config_id, value)
+        return {"ok": True, "configOptions": self.build_config_options(None)}
+
     def _ensure_session_materialized_locked(self, session_id: str) -> dict[str, Any] | None:
         sess = self._read_session_locked(session_id)
         if sess is not None:
@@ -1230,6 +1284,7 @@ class ClaudeCodeEngine:
         native = self._find_native_cli_session_locked(session_id)
         if native is None:
             return None
+        prefs = self._effective_prefs_locked()
         sess = {
             "sessionId": native["sessionId"],
             "claudeSessionId": native["claudeSessionId"],
@@ -1240,8 +1295,8 @@ class ClaudeCodeEngine:
             "customTitle": native.get("customTitle") or "",
             "cwd": self._resolve_safe_cwd(str(native.get("cwd") or ""), strict=False),
             "model": native.get("model") or "default",
-            "effort": "default",
-            "permissionMode": "plan",
+            "effort": prefs["effort"],
+            "permissionMode": prefs["permissionMode"],
             "createdAt": native.get("createdAt") or _now_iso(),
             "updatedAt": native.get("updatedAt") or _now_iso(),
             "messages": [],
@@ -1254,7 +1309,9 @@ class ClaudeCodeEngine:
     def create_session(self, title: str = "", model: str = "", cwd: str = "") -> dict[str, Any]:
         sid = f"{CLAUDE_SESSION_PREFIX}{uuid.uuid4().hex[:12]}"
         now = _now_iso()
-        chosen_model = model.strip() if model and model.strip() in _VALID_MODELS else "default"
+        with self._lock:
+            prefs = self._effective_prefs_locked()
+        chosen_model = model.strip() if model and model.strip() in _VALID_MODELS else prefs["model"]
         chosen_cwd = self._resolve_safe_cwd(cwd, strict=bool(cwd and cwd.strip()))
         sess: dict[str, Any] = {
             "sessionId": sid,
@@ -1264,8 +1321,8 @@ class ClaudeCodeEngine:
             "customTitle": title.strip(),
             "cwd": chosen_cwd,
             "model": chosen_model,
-            "effort": "default",
-            "permissionMode": "plan",
+            "effort": prefs["effort"],
+            "permissionMode": prefs["permissionMode"],
             "createdAt": now,
             "updatedAt": now,
             "messages": [],
@@ -1626,11 +1683,23 @@ class ClaudeCodeEngine:
         return {"ok": True, "sessionId": session_id}
 
     def build_config_options(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            prefs = self._effective_prefs_locked()
+            is_materialized = bool(session_id and self._read_session_locked(session_id) is not None)
         sess = self.get_session(session_id) if session_id else None
-        cur_model = str((sess or {}).get("model") or "default")
-        cur_effort = str((sess or {}).get("effort") or "default")
+        if sess is None:
+            cur_model = prefs["model"]
+            cur_effort = prefs["effort"]
+            cur_perm = prefs["permissionMode"]
+        elif not is_materialized and sess.get("source") == "cli":
+            cur_model = str(sess.get("model") or prefs["model"])
+            cur_effort = prefs["effort"]
+            cur_perm = prefs["permissionMode"]
+        else:
+            cur_model = str(sess.get("model") or prefs["model"])
+            cur_effort = str(sess.get("effort") or prefs["effort"])
+            cur_perm = str(sess.get("permissionMode") or prefs["permissionMode"])
         allowed_perms = _allowed_perm_modes()
-        cur_perm = str((sess or {}).get("permissionMode") or "plan")
         if cur_model not in _VALID_MODELS:
             cur_model = "default"
         if cur_effort not in _VALID_EFFORTS:
@@ -1671,10 +1740,13 @@ class ClaudeCodeEngine:
                 return {"ok": False, "error": "找不到該 Claude Code 對話"}
             if config_id == "model" and value in _VALID_MODELS:
                 sess["model"] = value
+                self._update_pref_locked(config_id, value)
             elif config_id == "effort" and value in _VALID_EFFORTS:
                 sess["effort"] = value
+                self._update_pref_locked(config_id, value)
             elif config_id == "permission_mode" and value in _allowed_perm_modes():
                 sess["permissionMode"] = value
+                self._update_pref_locked(config_id, value)
             sess["updatedAt"] = _now_iso()
             self._write_session_locked(sess)
         return {"ok": True, "configOptions": self.build_config_options(session_id)}
