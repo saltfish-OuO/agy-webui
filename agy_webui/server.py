@@ -10,6 +10,7 @@ import hashlib
 import ipaddress
 import itertools
 import json
+import math
 import os
 import queue
 import re
@@ -53,6 +54,7 @@ from discord_bridge import DiscordBridgeEngine  # noqa: E402
 from handoff_queue import HandoffQueueManager  # noqa: E402
 from context_inspector import get_context_item_detail, inspect_session_context  # noqa: E402
 from bg_proc_monitor import kill_bg_process, list_bg_processes  # noqa: E402
+from security_utils import build_safe_child_env, redact_secrets  # noqa: E402
 
 AGY_ACTION_RE = re.compile(r"\[\[AGY_ACTION:([a-z_]+)([^\]]*)\]\]", re.I)
 LINE_RANGE_RE = re.compile(r"#L(\d+)(?:-L?(\d+))?$", re.I)
@@ -3148,6 +3150,123 @@ def _build_allowed_origins(host: str, port: int, extra_hosts: Iterable[str] | No
     return origins
 
 
+
+
+def _bang_exec_allowed() -> bool:
+    return os.environ.get("AGY_ALLOW_BANG_EXEC", "").strip() == "1"
+
+
+def _exec_bang_command(
+    command: str,
+    cwd: str,
+    default_cwd: str,
+    timeout_s: Any = 30.0,
+) -> tuple[dict[str, Any], int]:
+    """Execute a local shell command triggered by `!` prefix (opt-in via AGY_ALLOW_BANG_EXEC=1)."""
+    if not _bang_exec_allowed():
+        return (
+            {
+                "ok": False,
+                "disabled": True,
+                "error": "本機安全預設未啟用 ! 直接執行指令；請於啟動腳本加入 AGY_ALLOW_BANG_EXEC=1（例如 local/start.bat）並重啟伺服器。",
+            },
+            403,
+        )
+    cmd = str(command or "").strip()
+    if not cmd:
+        return {"ok": False, "error": "指令不可為空"}, 400
+    if len(cmd) > 4000 or "\x00" in cmd:
+        return {"ok": False, "error": "指令過長或包含無效字元"}, 400
+
+    raw_cwd = str(cwd or "").strip()
+    if raw_cwd:
+        if os.name == "nt" and raw_cwd.startswith(("\\\\", "//")):
+            return {"ok": False, "error": "不支援 UNC 網路路徑作為工作目錄"}, 400
+        try:
+            work_dir = Path(raw_cwd).expanduser().resolve()
+        except OSError:
+            return {"ok": False, "error": "無效的工作目錄路徑"}, 400
+        if not work_dir.is_dir():
+            return {"ok": False, "error": f"找不到工作目錄：{raw_cwd}"}, 400
+    else:
+        try:
+            work_dir = Path(default_cwd or DEFAULT_CWD).expanduser().resolve()
+        except OSError:
+            return {"ok": False, "error": "無效的預設工作目錄路徑"}, 400
+        if not work_dir.is_dir():
+            return {"ok": False, "error": f"找不到工作目錄：{work_dir}"}, 400
+
+    raw_timeout = 30.0 if timeout_s is None or timeout_s == "" else timeout_s
+    try:
+        parsed_timeout = float(raw_timeout)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "timeout 必須為有效數字"}, 400
+    if not math.isfinite(parsed_timeout):
+        return {"ok": False, "error": "timeout 必須為有限數字"}, 400
+    clamped_timeout = max(1.0, min(120.0, parsed_timeout))
+    max_out = 65536
+    if os.name == "nt":
+        shell_bin = os.environ.get("COMSPEC") or "cmd.exe"
+        argv = [shell_bin, "/d", "/s", "/c", cmd]
+    else:
+        shell_bin = shutil.which("bash") or "/bin/sh"
+        argv = [shell_bin, "-c", cmd]
+
+    run_kw: dict[str, Any] = {
+        "cwd": str(work_dir),
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": clamped_timeout,
+        "env": build_safe_child_env(allow_agy=False, allow_gemini=False, allow_google=False, allow_anthropic=False),
+    }
+    if os.name == "nt":
+        run_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(argv, **run_kw)
+        dur_ms = int((time.perf_counter() - t0) * 1000)
+        raw_out = proc.stdout or ""
+        raw_err = proc.stderr or ""
+        truncated = len(raw_out) > max_out or len(raw_err) > max_out
+        return (
+            {
+                "ok": True,
+                "command": cmd,
+                "cwd": str(work_dir),
+                "exitCode": int(proc.returncode),
+                "durationMs": dur_ms,
+                "stdout": redact_secrets(raw_out[:max_out]),
+                "stderr": redact_secrets(raw_err[:max_out]),
+                "truncated": truncated,
+                "timedOut": False,
+            },
+            200,
+        )
+    except subprocess.TimeoutExpired as te:
+        dur_ms = int((time.perf_counter() - t0) * 1000)
+        raw_out = te.stdout.decode("utf-8", errors="replace") if isinstance(te.stdout, bytes) else str(te.stdout or "")
+        raw_err = te.stderr.decode("utf-8", errors="replace") if isinstance(te.stderr, bytes) else str(te.stderr or "")
+        return (
+            {
+                "ok": True,
+                "command": cmd,
+                "cwd": str(work_dir),
+                "exitCode": -1,
+                "durationMs": dur_ms,
+                "stdout": redact_secrets(raw_out[:max_out]),
+                "stderr": redact_secrets(raw_err[:max_out]),
+                "truncated": len(raw_out) > max_out or len(raw_err) > max_out,
+                "timedOut": True,
+            },
+            200,
+        )
+    except OSError as exc:
+        return {"ok": False, "error": f"無法啟動指令執行器：{exc}"}, 500
+
+
 def make_handler(
     bridge: AcpBridge,
     allowed_hosts: set[str] | None = None,
@@ -3256,6 +3375,7 @@ def make_handler(
             "claudeProvider": bridge.claude_code.get_cached_status(),
             "claudeQuota": bridge.claude_code.get_quota(force=False, peek_only=True),
             "claudeDefaultConfig": bridge.claude_code.build_config_options(None),
+            "bangExecEnabled": _bang_exec_allowed(),
             "init": bridge.init_result,
         }
 
@@ -3510,10 +3630,16 @@ def make_handler(
         }
 
     def _post_config(b: dict[str, Any]) -> Any:
+        if "configId" not in b or "value" not in b:
+            return {"ok": False, "error": "Missing configId or value"}, 400
+        cid, val = str(b["configId"]), str(b["value"])
+        if str(b.get("workbench") or "").strip().lower() == "claude" and not b.get("sessionId"):
+            if cid in ("model", "effort", "permission_mode"):
+                return bridge.claude_code.set_default_config(cid, val)
+            return {"ok": True, "configOptions": bridge.claude_code.build_config_options(None)}
         session_id = b.get("sessionId") or bridge.current_session_id
         if not session_id:
             return {"ok": False, "error": "No active session"}, 400
-        cid, val = str(b["configId"]), str(b["value"])
         if is_local_session_id(session_id):
             if cid in ("model", "thought_level", "local_mode"):
                 return bridge.local_llm.set_session_config(session_id, cid, val)
@@ -3714,6 +3840,12 @@ def make_handler(
         "/api/local/session/new": _post_local_session_new,
         "/api/claude/session/new": _post_claude_session_new,
         "/api/config": _post_config,
+        "/api/shell/exec": lambda b: _exec_bang_command(
+            _bstr(b, "command"),
+            _bstr(b, "cwd"),
+            bridge.default_cwd,
+            b.get("timeout"),
+        ),
         "/api/settings": lambda b: bridge.update_settings(b),
         "/api/profile/ui": _post_profile_ui,
         "/api/upload": lambda b: _safe_perm_val(lambda: bridge.save_uploaded_file(
