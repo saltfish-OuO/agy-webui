@@ -7,6 +7,7 @@
     LAYOUT_RATIOS: "agy_webui_layout_ratios",
     MEM_SIDE_COLLAPSED: "agy_webui_mem_side_collapsed",
     SHOW_SUPERSEDED: "agy_webui_show_superseded",
+    SHOW_ARCHIVED: "agy_webui_show_archived",
   };
 
   const DEFAULT_RATIOS = {
@@ -86,7 +87,7 @@
   let selectedNode = null;
   let notesCache = [];
   let activeNoteSlug = "";
-  let showArchived = false;
+  let showArchived = localStorage.getItem(LS_V05.SHOW_ARCHIVED) === "1";
   let showSuperseded = localStorage.getItem(LS_V05.SHOW_SUPERSEDED) !== "0";
   let groupedMode = localStorage.getItem(LS_V05.GROUPED) !== "0";
   let collapsedGroups = new Set(JSON.parse(localStorage.getItem(LS_V05.COLLAPSED_GROUPS) || "[]"));
@@ -1549,6 +1550,7 @@
     });
     $id("sessArchivedToggle")?.addEventListener("click", () => {
       showArchived = !showArchived;
+      localStorage.setItem(LS_V05.SHOW_ARCHIVED, showArchived ? "1" : "0");
       loadSessionsTree().catch(() => {});
     });
 

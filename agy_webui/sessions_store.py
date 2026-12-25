@@ -99,6 +99,7 @@ class SessionsStore:
         self.meta_path = self.data_dir / "sessions_meta.json"
         self._lock = threading.Lock()
         self._title_cache: dict[str, str] = {}
+        self._last_model_cache: dict[str, tuple[int, int, str, bool]] = {}
         self._meta: dict[str, Any] = self._load_meta()
 
     def _load_meta(self) -> dict[str, Any]:
@@ -215,6 +216,45 @@ class SessionsStore:
             sp[session_id] = cur
             self._save_meta_locked()
         return {"ok": True, "sessionId": session_id, "prefs": cur}
+
+    def _peek_last_raw_model(self, session_id: str) -> tuple[str, bool]:
+        """Cached 128 KB tail-scan of transcript.jsonl -> (raw_model, fully_scanned)."""
+        if not SAFE_SESSION_RE.match(session_id or ""):
+            return ("", True)
+        tpath = BRAIN_ROOT / session_id / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            if tpath.is_symlink() or not tpath.is_file():
+                return ("", True)
+            st = tpath.stat()
+        except OSError:
+            return ("", True)
+        with self._lock:
+            cached = self._last_model_cache.get(session_id)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return (cached[2], cached[3])
+        found = ""
+        fully_scanned = st.st_size <= 131072
+        try:
+            read_bytes = min(st.st_size, 131072)
+            with tpath.open("rb") as f:
+                if st.st_size > read_bytes:
+                    f.seek(st.st_size - read_bytes)
+                chunk = f.read(read_bytes).decode("utf-8", errors="replace")
+            for raw_line in reversed(chunk.splitlines()):
+                if '"PLANNER_RESPONSE"' not in raw_line or '"model"' not in raw_line:
+                    continue
+                try:
+                    obj = json.loads(raw_line)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("type") == "PLANNER_RESPONSE" and obj.get("model"):
+                    found = str(obj["model"])
+                    break
+        except Exception:
+            pass
+        with self._lock:
+            self._last_model_cache[session_id] = (st.st_mtime_ns, st.st_size, found, fully_scanned)
+        return (found, fully_scanned)
 
     def peek_last_model(self, session_id: str) -> tuple[str, str]:
         """Tail-scan transcript.jsonl for last PLANNER_RESPONSE model -> (acp_model_id, thought_level)."""
@@ -493,10 +533,14 @@ class SessionsStore:
 
             sp = session_prefs.get(sid) or {}
             saved_model = str(sp.get("model") or "")
-            if not saved_model and analytics is not None:
-                ps = analytics.get_session_parsed(sid)
-                if ps and ps.get("lastModel"):
-                    saved_model = str(ps["lastModel"])
+            if not saved_model:
+                peeked_model, fully_scanned = self._peek_last_raw_model(sid)
+                if peeked_model:
+                    saved_model = peeked_model
+                elif not fully_scanned and analytics is not None:
+                    ps = analytics.get_session_parsed(sid)
+                    if ps and ps.get("lastModel"):
+                        saved_model = str(ps["lastModel"])
             _, m_label, m_emoji, m_color = classify_model(saved_model) if saved_model else ("", "", "", "")
 
             items.append(

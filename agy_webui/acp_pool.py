@@ -388,6 +388,7 @@ class AcpWorker:
             }
 
     def _record_live_update(self, update: dict[str, Any]) -> None:
+        self.touch()
         kind = update.get("sessionUpdate")
         now = time.time()
         track_sub_args: tuple[str, dict[str, Any], float] | None = None
@@ -723,6 +724,21 @@ class AcpWorker:
         cutoff = now - 1800.0
         with self.subagent_lock:
             return [dict(v) for v in self.recent_subagents.values() if float(v.get("lastSeenAt") or 0) >= cutoff]
+
+    def has_active_subagents(self, window_sec: float = 1800.0) -> bool:
+        """True if this worker has a running subagent tool or recent subagent activity within window_sec."""
+        now = time.time()
+        cutoff = now - max(60.0, float(window_sec))
+        with self.live_lock:
+            lt = self.live_turn
+            if lt:
+                for t in (lt.get("tools") or {}).values():
+                    if self._is_subagent_tool_call(t) and str(t.get("status") or "").lower() not in (
+                        "completed", "failed", "error", "cancelled", "canceled"
+                    ):
+                        return True
+        with self.subagent_lock:
+            return any(float(v.get("lastSeenAt") or 0) >= cutoff for v in self.recent_subagents.values())
 
     def _read_stdout(self, proc: subprocess.Popen[str], gen: int) -> None:
         if not proc or not proc.stdout:

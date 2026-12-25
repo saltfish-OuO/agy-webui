@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>AGY WebUI v0.7 · AI 助手指揮艦橋 × 數據星象工作台</title>
 <link rel="stylesheet" href="/static/base_inline.css?v=20261204b" />
-<link rel="stylesheet" href="/static/v05.css?v=20261219c" />
-<link rel="stylesheet" href="/static/v07.css?v=20261219c" />
+<link rel="stylesheet" href="/static/v05.css?v=20261222c" />
+<link rel="stylesheet" href="/static/v07.css?v=20261222a" />
 </head>
 <body>
 <div id="app" class="app">
@@ -160,7 +160,8 @@
           <button class="view-tab" data-view="ops">🖥️ 系統總覽</button>
         </div>
         <div id="sessInfo" style="font-size:13px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap">尚未選擇對話</div>
-        <div class="topbar-right-tools">
+        <button id="toggleTopToolsBtn" type="button" class="top-tools-toggle" aria-expanded="false" aria-controls="sessInfo topbarRightTools chatTopControls" title="展開 / 收合上方工具列">▾ 工具</button>
+        <div id="topbarRightTools" class="topbar-right-tools">
           <button id="topDcConsoleBtn" type="button" class="top-tool-btn" style="display:none" title="開啟 Discord 即時控制台">
             <span id="topDcDot" class="top-dc-dot"></span>
             <span>🎛️ DC</span>
@@ -296,7 +297,8 @@
         <div id="pendingReactionsBar" class="pending-react-bar" aria-label="下次發話將告知的表情反應"></div>
         <div id="attachPreview" class="attach-preview" style="display:none"></div>
         <div class="compose-row">
-          <div id="input" class="rich-input is-empty" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true" data-placeholder="直接打字、Ctrl+V 貼圖/檔案，或拖放圖片／影片（圖片與影片都會直接插在文字游標正中間，影片自動背景單併發預處理！）…"></div>
+          <button id="bangModeBadge" type="button" class="bang-mode-badge" style="display:none" title="本機指令模式（輸入框為空時按 Backspace、Esc 或點擊此處退回一般對話模式）">!</button>
+          <div id="input" class="rich-input is-empty" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true" data-placeholder="輸入訊息，或貼上／拖放圖片與檔案…"></div>
           <div style="display:flex; flex-direction:column; gap:6px">
             <button id="sendBtn" class="primary" style="min-width:96px; height:36px">送出</button>
             <button id="interruptBtn" class="warn" style="min-width:96px; display:none" title="立刻打斷 AI 並改執行這句（Ctrl+Shift+Enter）">⚡ 強制插話</button>
@@ -1656,7 +1658,7 @@
 <script src="/static/starfield.js?v=20261213m13"></script>
 <script src="/static/personas.js?v=20261201b"></script>
 <script src="/static/radar_scheduler_panel.js?v=20261208b"></script>
-<script src="/static/v05_panels.js?v=20261219b"></script>
+<script src="/static/v05_panels.js?v=20261220a"></script>
 <script src="/static/analytics.js?v=20261219a"></script>
 <script src="/static/file_preview_studio.js?v=20261219d"></script>
 <script src="/static/ops.js"></script>
@@ -1691,8 +1693,10 @@ const LS = {
   LAST_SESSION: "agy_webui_last_session",
   LAST_CLAUDE_SESSION: "agy_webui_last_claude_session",
   CWD: "agy_webui_cwd",
+  CLAUDE_CWD: "agy_webui_claude_cwd",
   SIDEBAR_COLLAPSED: "agy_webui_sidebar_collapsed",
   PREF_PREFIX: "agy_webui_pref_",
+  CLAUDE_PREF_PREFIX: "agy_webui_claude_pref_",
 };
 
 const state = {
@@ -2240,7 +2244,7 @@ function setBusy(v) {
   const claudeMode = isClaudeSession(state.sessionId);
   $("sendBtn").textContent = v ? "📥 排隊送出" : "送出";
   $("sendBtn").disabled = false;
-  $("interruptBtn").style.display = v && !localMode && !claudeMode ? "block" : "none";
+  $("interruptBtn").style.display = v && !localMode ? "block" : "none";
   $("stopBtn").style.display = v ? "block" : "none";
   $("compactBtn").disabled = v || !state.sessionId || claudeMode;
   renderCompactPopover(state.lastContext);
@@ -3593,7 +3597,7 @@ function renderQueueBar() {
     chip.className = "queue-chip" + (item.mode === "interrupt" ? " interrupt" : "");
     const isGlobal = item.mode === "global_wait";
     const tag = item.mode === "interrupt" ? "⚡ 優先插話" : isGlobal ? "⏳ 全站排隊（等併發空位）" : "📥 排隊中";
-    const canPromote = item.mode !== "interrupt" && !isGlobal && !isLocalSession(state.sessionId) && !isClaudeSession(state.sessionId);
+    const canPromote = item.mode !== "interrupt" && !isGlobal && !isLocalSession(state.sessionId);
     chip.innerHTML = `
       <span class="queue-text"><strong>${tag}</strong>：${escapeHtml(item.preview || "")}</span>
       <div class="queue-btns">
@@ -3684,17 +3688,34 @@ function renderConfigOptions(opts) {
           await window.V07.patchSettings({ autoApprove: false });
         }
       }
-      if (opt.id === "model" && window.V07 && window.V07.handleModelChange) {
+      if (opt.id === "model" && getWorkbenchMode() !== "claude" && !isClaudeSession(state.sessionId) && window.V07 && window.V07.handleModelChange) {
         const prev = prevVal;
         await window.V07.handleModelChange(sel, opt, prev);
         prevVal = sel.value;
         return;
       }
       prevVal = sel.value;
-      localStorage.setItem(LS.PREF_PREFIX + opt.id, sel.value);
-      if (!state.sessionId) return;
+      const prefPrefix = (getWorkbenchMode() === "claude" || isClaudeSession(state.sessionId))
+        ? LS.CLAUDE_PREF_PREFIX
+        : LS.PREF_PREFIX;
+      localStorage.setItem(prefPrefix + opt.id, sel.value);
+      if (!state.sessionId) {
+        if (getWorkbenchMode() === "claude") {
+          try {
+            const r = await api("/api/config", { workbench: "claude", configId: opt.id, value: sel.value });
+            if (r.configOptions) {
+              state.claudeDefaultConfig = r.configOptions;
+              renderConfigOptions(r.configOptions);
+            }
+          } catch {}
+        }
+        return;
+      }
       const r = await api("/api/config", { sessionId: state.sessionId, configId: opt.id, value: sel.value });
       if (r.configOptions) renderConfigOptions(r.configOptions);
+      if (opt.id === "model" && isClaudeSession(state.sessionId) && window.V05?.loadSessionsTree) {
+        window.V05.loadSessionsTree().catch(() => {});
+      }
     };
     bar.appendChild(sel);
   }
@@ -3702,9 +3723,12 @@ function renderConfigOptions(opts) {
 
 async function applySavedPrefs() {
   if (!state.sessionId) return;
+  const prefPrefix = (getWorkbenchMode() === "claude" || isClaudeSession(state.sessionId))
+    ? LS.CLAUDE_PREF_PREFIX
+    : LS.PREF_PREFIX;
   for (const opt of state.configOptions) {
     if (opt.type !== "select") continue;
-    const saved = localStorage.getItem(LS.PREF_PREFIX + opt.id);
+    const saved = localStorage.getItem(prefPrefix + opt.id);
     if (saved && saved !== opt.currentValue && (opt.options || []).some((o) => o.value === saved)) {
       try {
         const r = await api("/api/config", { sessionId: state.sessionId, configId: opt.id, value: saved });
@@ -3801,6 +3825,7 @@ async function newClaudeSession() {
   clearReplyTarget();
   if (window.V05?.switchView) window.V05.switchView("chat");
   const cwd = $("cwdInput")?.value?.trim() || "";
+  if (cwd) localStorage.setItem(LS.CLAUDE_CWD, cwd);
   $("chat").innerHTML = "";
   state.activeAiMsg = null;
   state.activeUserMsg = null;
@@ -4356,6 +4381,138 @@ window.dispatchTaskTo4N = async function dispatchTaskTo4N(promptText, preferredM
 
 /* Rich Composer, Caret Manager, Media Probe & Smart Upload -> extracted to /static/rich_composer.js */
 
+function isRichInputEmpty() {
+  if (typeof syncRichEmpty === "function") syncRichEmpty();
+  const ed = $("input");
+  return !ed || ed.classList.contains("is-empty");
+}
+
+function setBangMode(active) {
+  const on = Boolean(active);
+  state.bangMode = on;
+  const badge = $("bangModeBadge");
+  const ed = $("input");
+  if (badge) badge.style.display = on ? "inline-flex" : "none";
+  if (ed) {
+    if (!ed.dataset.origPlaceholder) {
+      ed.dataset.origPlaceholder = ed.getAttribute("data-placeholder") || "";
+    }
+    ed.classList.toggle("bang-mode-active", on);
+    ed.setAttribute(
+      "data-placeholder",
+      on
+        ? "輸入本機指令（Enter 執行，Backspace 退出）…"
+        : ed.dataset.origPlaceholder
+    );
+  }
+}
+
+async function runBangCommand(cmdText) {
+  const chat = $("chat");
+  if (!chat) return;
+  const cwd = $("cwdInput")?.value?.trim() || "";
+  const card = document.createElement("div");
+  card.className = "bang-card";
+  card.innerHTML =
+    `<div class="bang-head">` +
+      `<div class="bang-cmd-wrap"><span class="bang-prompt">$</span><span class="bang-cmd" title="${escapeHtml(cmdText)}">${escapeHtml(cmdText)}</span></div>` +
+      `<div class="bang-meta"><span class="bang-badge warn">執行中…</span></div>` +
+    `</div>` +
+    `<div class="bang-body"><div class="bang-cwd">${escapeHtml(cwd || "預設工作目錄")}</div><pre class="bang-pre">正在執行本機指令（0 Token）…</pre></div>`;
+  chat.appendChild(card);
+  scrollToBottom(true);
+
+  const badgeEl = card.querySelector(".bang-badge");
+  const metaEl = card.querySelector(".bang-meta");
+  const bodyEl = card.querySelector(".bang-body");
+
+  try {
+    const res = await fetch("/api/shell/exec", {
+      method: "POST",
+      headers: Object.assign({ "Content-Type": "application/json" }, CSRF_TOKEN ? { "X-AGY-Token": CSRF_TOKEN } : {}),
+      body: JSON.stringify({ command: cmdText, cwd }),
+    });
+    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+    if (!res.ok || data.ok === false) {
+      if (badgeEl) {
+        badgeEl.className = "bang-badge " + (data.disabled ? "warn" : "err");
+        badgeEl.textContent = data.disabled ? "未啟用" : `HTTP ${res.status}`;
+      }
+      if (bodyEl) {
+        bodyEl.innerHTML = `<pre class="bang-pre stderr">${escapeHtml(data.error || "指令執行失敗")}</pre>`;
+      }
+      scrollToBottom(true);
+      return;
+    }
+
+    const okExit = data.exitCode === 0 && !data.timedOut;
+    if (badgeEl) {
+      badgeEl.className = "bang-badge " + (data.timedOut ? "warn" : (okExit ? "ok" : "err"));
+      badgeEl.textContent = data.timedOut ? "逾時" : `exit ${data.exitCode}`;
+    }
+    if (metaEl && typeof data.durationMs === "number") {
+      const dur = document.createElement("span");
+      dur.style.color = "var(--muted)";
+      dur.textContent = data.durationMs >= 1000 ? `${(data.durationMs / 1000).toFixed(2)}s` : `${data.durationMs}ms`;
+      metaEl.appendChild(dur);
+    }
+
+    const outTxt = String(data.stdout || "");
+    const errTxt = String(data.stderr || "");
+    const combined = [outTxt, errTxt].filter(Boolean).join("\n");
+    let bodyHtml = `<div class="bang-cwd">${escapeHtml(data.cwd || cwd)}</div>`;
+    if (outTxt) {
+      bodyHtml += `<pre class="bang-pre">${escapeHtml(outTxt)}</pre>`;
+    }
+    if (errTxt) {
+      bodyHtml += `<pre class="bang-pre stderr">${escapeHtml(errTxt)}</pre>`;
+    }
+    if (!outTxt && !errTxt) {
+      bodyHtml += `<pre class="bang-pre" style="color:var(--muted)">(無輸出)</pre>`;
+    }
+    if (data.truncated) {
+      bodyHtml += `<div style="font-size:10.5px;color:#fbbf24;margin-top:4px;">輸出超過 64 KB，已自動截斷。</div>`;
+    }
+    bodyHtml += `<div class="bang-acts"><button type="button" class="bang-act-btn" data-bang-act="copy">📋 複製輸出</button><button type="button" class="bang-act-btn" data-bang-act="insert">💬 帶入對話</button></div>`;
+    if (bodyEl) {
+      bodyEl.innerHTML = bodyHtml;
+      bodyEl.querySelector('[data-bang-act="copy"]')?.addEventListener("click", async (ev) => {
+        const btn = ev.currentTarget;
+        try {
+          await navigator.clipboard.writeText(combined || cmdText);
+          if (btn) {
+            btn.textContent = "✓ 已複製";
+            setTimeout(() => { btn.textContent = "📋 複製輸出"; }, 1200);
+          }
+        } catch {}
+      });
+      bodyEl.querySelector('[data-bang-act="insert"]')?.addEventListener("click", () => {
+        setBangMode(false);
+        const snippet = "```text\n$ " + cmdText + "\n" + (combined || "(無輸出)").slice(0, 8000) + "\n```\n";
+        const inp = $("input");
+        if (inp) {
+          inp.focus();
+          if (inp.isContentEditable) {
+            document.execCommand("insertText", false, snippet);
+          } else {
+            inp.value = (inp.value ? inp.value + "\n" : "") + snippet;
+          }
+        }
+      });
+    }
+    scrollToBottom(true);
+  } catch (e) {
+    if (badgeEl) {
+      badgeEl.className = "bang-badge err";
+      badgeEl.textContent = "失敗";
+    }
+    if (bodyEl) {
+      bodyEl.innerHTML = `<pre class="bang-pre stderr">${escapeHtml(e?.message || String(e))}</pre>`;
+    }
+    scrollToBottom(true);
+  }
+}
+
 async function sendPrompt(mode = "queue", overrideText = null) {
   const isOverride = typeof overrideText === "string";
   let text = "";
@@ -4389,6 +4546,18 @@ async function sendPrompt(mode = "queue", overrideText = null) {
   if (btwMatch && window.QuoteAnnotatorUI?.openBtwSideQuestion) {
     if (!isOverride) clearRichEditor();
     window.QuoteAnnotatorUI.openBtwSideQuestion((btwMatch[1] || "").trim());
+    return;
+  }
+  const isBangActive = !isOverride && !!state.bangMode && imgs.length === 0;
+  const bangMatch = imgs.length === 0 ? text.trim().match(/^!\s*(\S[\s\S]*)$/) : null;
+  if (isBangActive || bangMatch) {
+    const cmdText = isBangActive ? text.trim().replace(/^!\s*/, "") : bangMatch[1].trim();
+    if (!cmdText) return;
+    if (!isOverride) {
+      clearRichEditor();
+      setBangMode(false);
+    }
+    await runBangCommand(cmdText);
     return;
   }
   if (!isOverride && window._learnMyEmojis) window._learnMyEmojis(text);
@@ -4533,16 +4702,62 @@ $("toggleSidebarBtn").onclick = () => {
   requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
 };
 
+(() => {
+  const topbar = document.querySelector("header.topbar");
+  const btn = $("toggleTopToolsBtn");
+  if (!topbar || !btn) return;
+  const LS_KEY = "agy_mobile_topbar_open";
+  const applyTopTools = (open) => {
+    topbar.classList.toggle("mobile-tools-open", open);
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+    btn.textContent = open ? "▴ 收合" : "▾ 工具";
+  };
+  let initOpen = false;
+  try { initOpen = localStorage.getItem(LS_KEY) === "1"; } catch {}
+  applyTopTools(initOpen);
+  btn.addEventListener("click", () => {
+    const next = !topbar.classList.contains("mobile-tools-open");
+    applyTopTools(next);
+    try { localStorage.setItem(LS_KEY, next ? "1" : "0"); } catch {}
+    requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+  });
+})();
+
 $("enterMode").checked = localStorage.getItem(LS.ENTER_NEWLINE) !== "0";
 $("enterMode").onchange = () => {
   localStorage.setItem(LS.ENTER_NEWLINE, $("enterMode").checked ? "1" : "0");
 };
 
+$("bangModeBadge")?.addEventListener("click", () => {
+  setBangMode(false);
+  $("input")?.focus();
+});
+
 $("input").addEventListener("keydown", (e) => {
   if (e.isComposing || e.keyCode === 229) return;
+  if (!state.bangMode && e.key === "!" && !e.ctrlKey && !e.metaKey && !e.altKey && isRichInputEmpty()) {
+    e.preventDefault();
+    setBangMode(true);
+    return;
+  }
+  if (state.bangMode && e.key === "Backspace" && isRichInputEmpty()) {
+    e.preventDefault();
+    setBangMode(false);
+    return;
+  }
+  if (e.key === "Escape" && state.bangMode) {
+    e.preventDefault();
+    setBangMode(false);
+    return;
+  }
   if (e.key === "Escape" && state.replyTarget) {
     e.preventDefault();
     clearReplyTarget();
+    return;
+  }
+  if (state.bangMode && e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    sendPrompt("queue");
     return;
   }
   if (e.key === "Enter" && e.ctrlKey && e.shiftKey) {
@@ -4558,7 +4773,42 @@ $("input").addEventListener("keydown", (e) => {
   }
 });
 
-$("input").addEventListener("input", () => { syncRichEmpty(); saveRichCaret(); });
+function tryEnterBangModeFromInput() {
+  if (state.bangMode) return false;
+  const ed = $("input");
+  const hasRichChild = ed && ed.querySelector("img, .rich-att-chip, .rich-quote-chip, .rich-paste-chip, .rich-file-chip");
+  if (!ed || hasRichChild) return false;
+  const raw = (ed.textContent || "").replace(/\u200B/g, "");
+  if (!raw.startsWith("!")) return false;
+  const rest = raw.slice(1);
+  ed.textContent = rest;
+  syncRichEmpty();
+  if (rest) {
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(ed);
+    range.collapse(false);
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  }
+  setBangMode(true);
+  return true;
+}
+
+$("input").addEventListener("input", (e) => {
+  syncRichEmpty();
+  if (!e.isComposing) {
+    tryEnterBangModeFromInput();
+  }
+  saveRichCaret();
+});
+$("input").addEventListener("compositionend", () => {
+  queueMicrotask(() => {
+    syncRichEmpty();
+    tryEnterBangModeFromInput();
+    saveRichCaret();
+  });
+});
 $("input").addEventListener("keyup", saveRichCaret);
 $("input").addEventListener("mouseup", saveRichCaret);
 
@@ -5402,7 +5652,9 @@ window.markActiveToolAutoApproved = (p) => {
   } catch (e) {
     log("[status] " + (e?.message || e));
   }
-  const savedCwd = localStorage.getItem(LS.CWD);
+  const savedCwd = state.workbenchMode === "claude"
+    ? (localStorage.getItem(LS.CLAUDE_CWD) || localStorage.getItem(LS.CWD))
+    : localStorage.getItem(LS.CWD);
   $("cwdInput").value = savedCwd || st.defaultCwd || "";
   initPrivacyMaskToggles();
   applyStatusSnapshot(st, false);

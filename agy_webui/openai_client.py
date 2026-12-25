@@ -1543,6 +1543,7 @@ class LocalOpenAIEngine:
         self._deleted_sessions: set[str] = set()
         self._cancel_events: dict[str, threading.Event] = {}
         self._live_turns: dict[str, dict[str, Any]] = {}
+        self._list_meta_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
         self._queues: dict[str, list[dict[str, Any]]] = {}
         self._queue_seq = 0
         # Active synchronous complete() background calls (AutoDream / Radar / Diary / DM)
@@ -2821,33 +2822,70 @@ class LocalOpenAIEngine:
     def list_sessions(self, query: str = "") -> list[dict[str, Any]]:
         q = (query or "").strip().lower()
         out: list[dict[str, Any]] = []
+        default_model = str(self._config.get("model") or "Strata")
+
+        file_stats: list[tuple[int, int, str]] = []
+        live_paths: set[str] = set()
+        try:
+            with os.scandir(self.chats_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if not (name.startswith("local_") and name.endswith(".json")):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    live_paths.add(entry.path)
+                    file_stats.append((st.st_mtime_ns, st.st_size, entry.path))
+        except OSError:
+            return []
+
+        file_stats.sort(key=lambda t: t[0], reverse=True)
         with self._store_lock:
-            files = sorted(self.chats_dir.glob("local_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-            for p in files[:60]:
+            cache_snap = dict(self._list_meta_cache)
+
+        cache_updates: dict[str, tuple[int, int, dict[str, Any]]] = {}
+        for mtime_ns, size, path_str in file_stats[:60]:
+            cached = cache_snap.get(path_str)
+            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+                item = dict(cached[2])
+            else:
                 try:
-                    obj = json.loads(p.read_text(encoding="utf-8"))
+                    obj = json.loads(Path(path_str).read_text(encoding="utf-8"))
                 except Exception:
                     continue
                 if not isinstance(obj, dict) or not obj.get("sessionId"):
                     continue
                 title = str(obj.get("customTitle") or obj.get("title") or obj["sessionId"])
-                model = str(obj.get("model") or self._config.get("model") or "Strata")
-                if q and q not in title.lower() and q not in model.lower():
-                    continue
+                raw_model = str(obj.get("model") or "")
                 lu = obj.get("lastUsage") or {}
-                out.append(
-                    {
-                        "sessionId": obj["sessionId"],
-                        "title": title,
-                        "customTitle": obj.get("customTitle") or "",
-                        "model": model,
-                        "updatedAt": obj.get("updatedAt") or "",
-                        "messageCount": len(obj.get("messages") or []),
-                        "lastTps": float(lu.get("tps") or 0.0),
-                        "lastPromptTokens": int(lu.get("promptTokens") or 0),
-                        "isLocal": True,
-                    }
-                )
+                item = {
+                    "sessionId": obj["sessionId"],
+                    "title": title,
+                    "customTitle": obj.get("customTitle") or "",
+                    "model": raw_model,
+                    "updatedAt": obj.get("updatedAt") or "",
+                    "messageCount": len(obj.get("messages") or []),
+                    "lastTps": float(lu.get("tps") or 0.0),
+                    "lastPromptTokens": int(lu.get("promptTokens") or 0),
+                    "isLocal": True,
+                }
+                cache_updates[path_str] = (mtime_ns, size, item)
+                item = dict(item)
+            if not item.get("model"):
+                item["model"] = default_model
+            if q and q not in item["title"].lower() and q not in item["model"].lower():
+                continue
+            out.append(item)
+
+        with self._store_lock:
+            if cache_updates:
+                self._list_meta_cache.update(cache_updates)
+            for stale in [k for k in self._list_meta_cache if k not in live_paths]:
+                self._list_meta_cache.pop(stale, None)
         return out
 
     def build_config_options(self, session_id: str | None = None) -> list[dict[str, Any]]:

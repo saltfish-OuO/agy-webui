@@ -6,6 +6,7 @@ Pure Python 3.10+ stdlib. Safely degrades when `claude` CLI is not installed.
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
@@ -29,6 +30,29 @@ _SAFE_SESSION_RE = re.compile(r"^claude_[A-Za-z0-9_-]{4,64}$")
 _MAX_JSONL_BYTES = 128 * 1024 * 1024      # 128 MB per CLI JSONL cap
 _MAX_JSONL_LINE_CHARS = 2 * 1024 * 1024   # 2M chars per JSONL line cap
 _CLI_FLAGS_FAIL_TTL_SEC = 30.0
+_CLI_META_CACHE_VERSION = 1
+_CLI_META_CACHE_MAX_ENTRIES = 5000
+_JSONL_TS_RE = re.compile(r'"timestamp"\s*:\s*"([^"]{1,64})"')
+_SKIP_JSONL_TYPE_MARKERS = (
+    '"type":"progress"',
+    '"type": "progress"',
+    '"type":"file-history-snapshot"',
+    '"type": "file-history-snapshot"',
+    '"type":"queue-operation"',
+    '"type": "queue-operation"',
+    '"type":"system"',
+    '"type": "system"',
+)
+_KEEP_JSONL_TYPE_MARKERS = (
+    '"type":"user"',
+    '"type": "user"',
+    '"type":"assistant"',
+    '"type": "assistant"',
+    '"type":"custom-title"',
+    '"type": "custom-title"',
+    '"type":"summary"',
+    '"type": "summary"',
+)
 
 CLAUDE_MODEL_OPTIONS: list[tuple[str, str]] = [
     ("default", "✦ Claude 預設模型"),
@@ -208,13 +232,14 @@ def _iso_from_mtime(mtime: float) -> str:
     return datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
 
 
-def _parse_cli_jsonl_summary(path: Path) -> dict[str, Any] | None:
-    if path.is_symlink():
-        return None
-    try:
-        st = path.stat()
-    except OSError:
-        return None
+def _parse_cli_jsonl_summary(path: Path, st: os.stat_result | None = None) -> dict[str, Any] | None:
+    if st is None:
+        if path.is_symlink():
+            return None
+        try:
+            st = path.stat()
+        except OSError:
+            return None
     if st.st_size <= 0 or st.st_size > _MAX_JSONL_BYTES:
         return None
 
@@ -237,6 +262,34 @@ def _parse_cli_jsonl_summary(path: Path) -> dict[str, Any] | None:
                 line = line.strip()
                 if not line:
                     continue
+                # Fast pre-filter: skip heavy non-summary lines (progress/snapshots/pure tool_result)
+                # once session cwd and created_at are already known and no cost field is present.
+                if cwd and created_at and "costUSD" not in line and "total_cost_usd" not in line:
+                    skip_line = False
+                    if any(m in line for m in _SKIP_JSONL_TYPE_MARKERS) and not any(
+                        m in line for m in _KEEP_JSONL_TYPE_MARKERS
+                    ):
+                        skip_line = True
+                    elif (
+                        ('"type":"tool_result"' in line or '"type": "tool_result"' in line)
+                        and ('"content":[' in line or '"content": [' in line)
+                        and '"type":"text"' not in line
+                        and '"type": "text"' not in line
+                        and '"type":"assistant"' not in line
+                        and '"type": "assistant"' not in line
+                        and '"type":"custom-title"' not in line
+                        and '"type": "custom-title"' not in line
+                        and '"type":"summary"' not in line
+                        and '"type": "summary"' not in line
+                    ):
+                        skip_line = True
+                    if skip_line:
+                        m_ts = _JSONL_TS_RE.search(line)
+                        if m_ts:
+                            ts_fast = m_ts.group(1).strip()
+                            if ts_fast:
+                                updated_at = ts_fast
+                        continue
                 try:
                     ev = json.loads(line)
                 except Exception:
@@ -658,11 +711,21 @@ def _now_iso() -> str:
 
 
 def _build_claude_env(*, include_credentials: bool = True) -> dict[str, str]:
+    extra: dict[str, str] | None = None
+    if include_credentials:
+        extra = {}
+        for k in ("API_TIMEOUT_MS", "MCP_TOOL_TIMEOUT", "BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS"):
+            v = str(os.environ.get(k) or "").strip()
+            if v.isdigit() and int(v) > 0:
+                extra[k] = v
+        # Default API_TIMEOUT_MS to 30 min (1,800,000 ms) so waiting on long subagents does not time out at 600s
+        extra.setdefault("API_TIMEOUT_MS", "1800000")
     return build_safe_child_env(
         allow_agy=False,
         allow_gemini=False,
         allow_google=False,
         allow_anthropic=include_credentials,
+        extra_env=extra,
     )
 
 
@@ -829,6 +892,8 @@ class ClaudeCodeEngine:
         self.chats_dir.mkdir(parents=True, exist_ok=True)
         self._claude_projects_dir = Path(claude_projects_dir) if claude_projects_dir is not None else _default_claude_projects_dir()
         self._hidden_cli_path = self.chats_dir / "_hidden_cli.json"
+        self._prefs_path = self.chats_dir / "_prefs.json"
+        self._cli_meta_cache_path = self.chats_dir / "_cli_meta_cache.json"
         self.default_cwd = default_cwd or str(Path.cwd())
         self._broadcast = broadcast_fn or (lambda _ev, _payload: None)
         self._pool_changed = pool_changed_fn or (lambda: None)
@@ -838,10 +903,14 @@ class ClaudeCodeEngine:
         self._active_procs: dict[str, subprocess.Popen[str]] = {}
         self._cancel_flags: dict[str, threading.Event] = {}
         self._queues: dict[str, list[dict[str, Any]]] = {}
+        self._interrupt_resume_sessions: set[str] = set()
         self._live_turns: dict[str, dict[str, Any]] = {}
+        self._meta_cache_write_lock = threading.Lock()
         self._cli_meta_cache: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
+        self._webui_meta_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
         self._cli_analytics_cache: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
         self._cli_history_cache: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
+        self._load_cli_meta_cache()
         self._quota_cache: dict[str, Any] | None = None
         self._quota_fetched_at: float = 0.0
         self._quota_backoff_until: float = 0.0
@@ -1106,13 +1175,13 @@ class ClaudeCodeEngine:
         except Exception:
             return None
 
-    def _is_safe_cli_jsonl(self, path: Path) -> bool:
+    def _is_safe_cli_jsonl(self, path: Path, proj_root: Path | None = None) -> bool:
         try:
             if path.is_symlink() or not path.is_file():
                 return False
-            proj_root = self._claude_projects_dir.resolve()
+            root = proj_root if proj_root is not None else self._claude_projects_dir.resolve()
             resolved = path.resolve()
-            return resolved.is_relative_to(proj_root)
+            return resolved.is_relative_to(root)
         except OSError:
             return False
 
@@ -1157,46 +1226,213 @@ class ClaudeCodeEngine:
         tmp.write_text(json.dumps(sorted(hidden), ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self._hidden_cli_path)
 
-    def _scan_native_cli_sessions_locked(self, known_claude_sids: set[str] | None = None) -> list[dict[str, Any]]:
-        proj_dir = self._claude_projects_dir
-        if not proj_dir.is_dir():
-            return []
-        hidden = self._load_hidden_cli_locked()
-        known = known_claude_sids or set()
-        discovered: list[dict[str, Any]] = []
-        new_index: dict[str, dict[str, Any]] = {}
-        live_paths: set[str] = set()
+    def _load_cli_meta_cache(self) -> None:
+        if not self._cli_meta_cache_path.is_file() or self._cli_meta_cache_path.is_symlink():
+            return
+        try:
+            raw = json.loads(self._cli_meta_cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict) or raw.get("version") != _CLI_META_CACHE_VERSION:
+            return
+        entries = raw.get("entries")
+        if not isinstance(entries, dict):
+            return
+        loaded: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
+        for k, v in entries.items():
+            if not isinstance(k, str) or not isinstance(v, dict):
+                continue
+            mtime_ns = v.get("mtimeNs")
+            size = v.get("size")
+            summary = v.get("summary")
+            if isinstance(mtime_ns, int) and isinstance(size, int) and (summary is None or isinstance(summary, dict)):
+                loaded[k] = (mtime_ns, size, summary)
+        with self._lock:
+            self._cli_meta_cache.update(loaded)
+
+    def _save_cli_meta_cache(self, snapshot: dict[str, tuple[int, int, dict[str, Any] | None]]) -> None:
+        items = list(snapshot.items())
+        if len(items) > _CLI_META_CACHE_MAX_ENTRIES:
+            items.sort(key=lambda kv: kv[1][0], reverse=True)
+            items = items[:_CLI_META_CACHE_MAX_ENTRIES]
+        payload = {
+            "version": _CLI_META_CACHE_VERSION,
+            "entries": {
+                k: {"mtimeNs": mtime_ns, "size": size, "summary": summary}
+                for k, (mtime_ns, size, summary) in items
+            },
+        }
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        with self._meta_cache_write_lock:
+            try:
+                atomic_write_text(self._cli_meta_cache_path, text, secret=True)
+            except OSError:
+                pass
+
+    def _load_webui_session_summaries(self) -> list[dict[str, Any]]:
+        """Read lightweight WebUI claude_*.json summaries using (mtime_ns, size) cache."""
+        with self._lock:
+            cache_snap = dict(self._webui_meta_cache)
+
+        live_keys: set[str] = set()
+        results: list[dict[str, Any]] = []
+        updated: dict[str, tuple[int, int, dict[str, Any]]] = {}
 
         try:
-            project_subdirs = [d for d in proj_dir.iterdir() if not d.is_symlink() and d.is_dir()]
+            with os.scandir(self.chats_dir) as it:
+                entries = list(it)
         except OSError:
             return []
 
-        for sub in project_subdirs:
+        for entry in entries:
+            name = entry.name
+            if not (name.startswith("claude_") and name.endswith(".json")):
+                continue
             try:
-                files = list(sub.glob("*.jsonl"))
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
-            for fp in files:
-                name = fp.name
-                if ".orphaned-" in name or ".superseded-" in name:
-                    continue
-                if not _SAFE_CLI_UUID_RE.fullmatch(fp.stem):
-                    continue
-                if not self._is_safe_cli_jsonl(fp):
-                    continue
-                key = str(fp)
-                live_paths.add(key)
-                try:
-                    st = fp.stat()
-                except OSError:
-                    continue
-                cached = self._cli_meta_cache.get(key)
-                if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-                    summary = cached[2]
+            key = entry.path
+            live_keys.add(key)
+            cached = cache_snap.get(key)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                results.append(dict(cached[2]))
+                continue
+            try:
+                raw = json.loads(Path(key).read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            msgs = raw.get("messages")
+            msg_cnt = len(msgs) if isinstance(msgs, list) else int(raw.get("messageCount") or 0)
+            summary = {
+                "sessionId": str(raw.get("sessionId") or Path(name).stem),
+                "claudeSessionId": str(raw.get("claudeSessionId") or "").strip(),
+                "title": str(raw.get("title") or ""),
+                "customTitle": str(raw.get("customTitle") or ""),
+                "source": str(raw.get("source") or "webui"),
+                "model": str(raw.get("model") or "default"),
+                "effort": str(raw.get("effort") or "default"),
+                "permissionMode": str(raw.get("permissionMode") or "plan"),
+                "cwd": str(raw.get("cwd") or ""),
+                "createdAt": str(raw.get("createdAt") or ""),
+                "updatedAt": str(raw.get("updatedAt") or ""),
+                "jsonlPath": str(raw.get("jsonlPath") or ""),
+                "lastUsage": dict(raw["lastUsage"]) if isinstance(raw.get("lastUsage"), dict) else {},
+                "totalCostUsd": float(raw.get("totalCostUsd") or 0.0),
+                "messageCount": msg_cnt,
+            }
+            updated[key] = (st.st_mtime_ns, st.st_size, summary)
+            results.append(dict(summary))
+
+        with self._lock:
+            if updated:
+                self._webui_meta_cache.update(updated)
+            for stale in [k for k in self._webui_meta_cache if k not in live_keys]:
+                self._webui_meta_cache.pop(stale, None)
+        return results
+
+    def _scan_native_cli_sessions(self, known_claude_sids: set[str] | None = None) -> list[dict[str, Any]]:
+        proj_dir = self._claude_projects_dir
+        if not proj_dir.is_dir():
+            return []
+        try:
+            proj_root = proj_dir.resolve()
+        except OSError:
+            return []
+
+        with self._lock:
+            hidden = self._load_hidden_cli_locked()
+            cache_snap = dict(self._cli_meta_cache)
+
+        known = known_claude_sids or set()
+        live_paths: set[str] = set()
+        candidates: list[tuple[str, Path, os.stat_result]] = []
+        cached_summaries: dict[str, dict[str, Any] | None] = {}
+        to_parse: list[tuple[str, Path, os.stat_result]] = []
+
+        try:
+            with os.scandir(proj_dir) as sub_it:
+                subdirs = [e for e in sub_it if e.is_dir(follow_symlinks=False)]
+        except OSError:
+            return []
+
+        for sub in subdirs:
+            try:
+                with os.scandir(sub.path) as file_it:
+                    for entry in file_it:
+                        name = entry.name
+                        if not name.endswith(".jsonl"):
+                            continue
+                        if ".orphaned-" in name or ".superseded-" in name:
+                            continue
+                        stem = name[:-6]
+                        if not _SAFE_CLI_UUID_RE.fullmatch(stem):
+                            continue
+                        try:
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            fp = Path(entry.path)
+                            resolved_fp = fp.resolve()
+                            if not resolved_fp.is_relative_to(proj_root):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        key = os.path.normcase(str(resolved_fp))
+                        live_paths.add(key)
+                        candidates.append((key, fp, st))
+                        cached = cache_snap.get(key)
+                        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                            cached_summaries[key] = cached[2]
+                        else:
+                            to_parse.append((key, fp, st))
+            except OSError:
+                continue
+
+        newly_parsed: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
+        if len(to_parse) >= 4:
+            max_workers = min(4, len(to_parse))
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_workers, thread_name_prefix="claude-scan"
+            ) as pool:
+                futs = {
+                    pool.submit(_parse_cli_jsonl_summary, fp, st): (key, st)
+                    for key, fp, st in to_parse
+                }
+                for fut, (key, st) in futs.items():
+                    try:
+                        summary = fut.result()
+                    except Exception:
+                        summary = None
+                    newly_parsed[key] = (st.st_mtime_ns, st.st_size, summary)
+        else:
+            for key, fp, st in to_parse:
+                summary = _parse_cli_jsonl_summary(fp, st=st)
+                newly_parsed[key] = (st.st_mtime_ns, st.st_size, summary)
+
+        discovered: list[dict[str, Any]] = []
+        new_index: dict[str, dict[str, Any]] = {}
+        dirty = bool(newly_parsed)
+        cache_to_save: dict[str, tuple[int, int, dict[str, Any] | None]] | None = None
+
+        with self._lock:
+            if newly_parsed:
+                self._cli_meta_cache.update(newly_parsed)
+            stale_keys = [k for k in self._cli_meta_cache if k not in live_paths]
+            if stale_keys:
+                dirty = True
+                for stale in stale_keys:
+                    self._cli_meta_cache.pop(stale, None)
+
+            for key, _fp, _st in candidates:
+                if key in newly_parsed:
+                    summary = newly_parsed[key][2]
                 else:
-                    summary = _parse_cli_jsonl_summary(fp)
-                    self._cli_meta_cache[key] = (st.st_mtime_ns, st.st_size, summary)
+                    summary = cached_summaries.get(key)
                 if summary is None:
                     continue
                 sid = summary["sessionId"]
@@ -1208,10 +1444,16 @@ class ClaudeCodeEngine:
                 new_index[sid] = dict(summary)
                 discovered.append(dict(summary))
 
-        for stale in [k for k in self._cli_meta_cache if k not in live_paths]:
-            self._cli_meta_cache.pop(stale, None)
-        self._cli_index = new_index
+            self._cli_index = new_index
+            if dirty:
+                cache_to_save = dict(self._cli_meta_cache)
+
+        if cache_to_save is not None:
+            self._save_cli_meta_cache(cache_to_save)
         return discovered
+
+    def _scan_native_cli_sessions_locked(self, known_claude_sids: set[str] | None = None) -> list[dict[str, Any]]:
+        return self._scan_native_cli_sessions(known_claude_sids)
 
     def _find_native_cli_session_locked(self, session_id: str) -> dict[str, Any] | None:
         if session_id in self._cli_index:
@@ -1223,6 +1465,59 @@ class ClaudeCodeEngine:
         item = self._cli_index.get(session_id)
         return dict(item) if item is not None else None
 
+    def _load_prefs_locked(self) -> dict[str, str]:
+        if not self._prefs_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self._prefs_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
+        except Exception:
+            pass
+        return {}
+
+    def _save_prefs_locked(self, prefs: dict[str, str]) -> None:
+        atomic_write_text(self._prefs_path, json.dumps(prefs, ensure_ascii=False, indent=2))
+
+    def _update_pref_locked(self, config_id: str, value: str) -> None:
+        prefs = self._load_prefs_locked()
+        changed = False
+        if config_id == "model" and value in _VALID_MODELS:
+            if prefs.get("model") != value:
+                prefs["model"] = value
+                changed = True
+        elif config_id == "effort" and value in _VALID_EFFORTS:
+            if prefs.get("effort") != value:
+                prefs["effort"] = value
+                changed = True
+        elif config_id == "permission_mode" and value in _allowed_perm_modes():
+            if prefs.get("permissionMode") != value:
+                prefs["permissionMode"] = value
+                changed = True
+        if changed:
+            try:
+                self._save_prefs_locked(prefs)
+            except OSError:
+                pass
+
+    def _effective_prefs_locked(self) -> dict[str, str]:
+        raw = self._load_prefs_locked()
+        model = raw.get("model", "default")
+        if model not in _VALID_MODELS:
+            model = "default"
+        effort = raw.get("effort", "default")
+        if effort not in _VALID_EFFORTS:
+            effort = "default"
+        perm = raw.get("permissionMode", "plan")
+        if perm not in _allowed_perm_modes():
+            perm = "plan"
+        return {"model": model, "effort": effort, "permissionMode": perm}
+
+    def set_default_config(self, config_id: str, value: str) -> dict[str, Any]:
+        with self._lock:
+            self._update_pref_locked(config_id, value)
+        return {"ok": True, "configOptions": self.build_config_options(None)}
+
     def _ensure_session_materialized_locked(self, session_id: str) -> dict[str, Any] | None:
         sess = self._read_session_locked(session_id)
         if sess is not None:
@@ -1230,6 +1525,7 @@ class ClaudeCodeEngine:
         native = self._find_native_cli_session_locked(session_id)
         if native is None:
             return None
+        prefs = self._effective_prefs_locked()
         sess = {
             "sessionId": native["sessionId"],
             "claudeSessionId": native["claudeSessionId"],
@@ -1240,8 +1536,8 @@ class ClaudeCodeEngine:
             "customTitle": native.get("customTitle") or "",
             "cwd": self._resolve_safe_cwd(str(native.get("cwd") or ""), strict=False),
             "model": native.get("model") or "default",
-            "effort": "default",
-            "permissionMode": "plan",
+            "effort": prefs["effort"],
+            "permissionMode": prefs["permissionMode"],
             "createdAt": native.get("createdAt") or _now_iso(),
             "updatedAt": native.get("updatedAt") or _now_iso(),
             "messages": [],
@@ -1254,7 +1550,9 @@ class ClaudeCodeEngine:
     def create_session(self, title: str = "", model: str = "", cwd: str = "") -> dict[str, Any]:
         sid = f"{CLAUDE_SESSION_PREFIX}{uuid.uuid4().hex[:12]}"
         now = _now_iso()
-        chosen_model = model.strip() if model and model.strip() in _VALID_MODELS else "default"
+        with self._lock:
+            prefs = self._effective_prefs_locked()
+        chosen_model = model.strip() if model and model.strip() in _VALID_MODELS else prefs["model"]
         chosen_cwd = self._resolve_safe_cwd(cwd, strict=bool(cwd and cwd.strip()))
         sess: dict[str, Any] = {
             "sessionId": sid,
@@ -1264,8 +1562,8 @@ class ClaudeCodeEngine:
             "customTitle": title.strip(),
             "cwd": chosen_cwd,
             "model": chosen_model,
-            "effort": "default",
-            "permissionMode": "plan",
+            "effort": prefs["effort"],
+            "permissionMode": prefs["permissionMode"],
             "createdAt": now,
             "updatedAt": now,
             "messages": [],
@@ -1287,48 +1585,41 @@ class ClaudeCodeEngine:
         q = (query or "").strip().lower()
         out: list[dict[str, Any]] = []
         seen_uuids: set[str] = set()
-        with self._lock:
-            for p in self.chats_dir.glob("claude_*.json"):
-                try:
-                    raw = json.loads(p.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                if not isinstance(raw, dict):
-                    continue
-                cuuid = str(raw.get("claudeSessionId") or "").strip()
-                if cuuid:
-                    seen_uuids.add(cuuid)
-                sid = str(raw.get("sessionId") or p.stem)
-                title = str(raw.get("customTitle") or raw.get("title") or sid)
-                if q and q not in title.lower() and q not in sid.lower():
-                    continue
-                out.append({
-                    "sessionId": sid,
-                    "title": title,
-                    "customTitle": str(raw.get("customTitle") or ""),
-                    "model": str(raw.get("model") or "default"),
-                    "cwd": str(raw.get("cwd") or self.default_cwd),
-                    "createdAt": str(raw.get("createdAt") or ""),
-                    "updatedAt": str(raw.get("updatedAt") or ""),
-                    "messageCount": len(raw.get("messages") or []),
-                    "source": str(raw.get("source") or "webui"),
-                })
-            for raw in self._scan_native_cli_sessions_locked(seen_uuids):
-                sid = str(raw.get("sessionId") or "")
-                title = str(raw.get("customTitle") or raw.get("title") or sid)
-                if q and q not in title.lower() and q not in sid.lower():
-                    continue
-                out.append({
-                    "sessionId": sid,
-                    "title": title,
-                    "customTitle": str(raw.get("customTitle") or ""),
-                    "model": str(raw.get("model") or "default"),
-                    "cwd": str(raw.get("cwd") or self.default_cwd),
-                    "createdAt": str(raw.get("createdAt") or ""),
-                    "updatedAt": str(raw.get("updatedAt") or ""),
-                    "messageCount": int(raw.get("messageCount") or 0),
-                    "source": "cli",
-                })
+        for raw in self._load_webui_session_summaries():
+            cuuid = str(raw.get("claudeSessionId") or "").strip()
+            if cuuid:
+                seen_uuids.add(cuuid)
+            sid = str(raw.get("sessionId") or "")
+            title = str(raw.get("customTitle") or raw.get("title") or sid)
+            if q and q not in title.lower() and q not in sid.lower():
+                continue
+            out.append({
+                "sessionId": sid,
+                "title": title,
+                "customTitle": str(raw.get("customTitle") or ""),
+                "model": str(raw.get("model") or "default"),
+                "cwd": str(raw.get("cwd") or self.default_cwd),
+                "createdAt": str(raw.get("createdAt") or ""),
+                "updatedAt": str(raw.get("updatedAt") or ""),
+                "messageCount": int(raw.get("messageCount") or 0),
+                "source": str(raw.get("source") or "webui"),
+            })
+        for raw in self._scan_native_cli_sessions(seen_uuids):
+            sid = str(raw.get("sessionId") or "")
+            title = str(raw.get("customTitle") or raw.get("title") or sid)
+            if q and q not in title.lower() and q not in sid.lower():
+                continue
+            out.append({
+                "sessionId": sid,
+                "title": title,
+                "customTitle": str(raw.get("customTitle") or ""),
+                "model": str(raw.get("model") or "default"),
+                "cwd": str(raw.get("cwd") or self.default_cwd),
+                "createdAt": str(raw.get("createdAt") or ""),
+                "updatedAt": str(raw.get("updatedAt") or ""),
+                "messageCount": int(raw.get("messageCount") or 0),
+                "source": "cli",
+            })
         out.sort(key=lambda x: x.get("updatedAt") or "", reverse=True)
         return out
 
@@ -1349,100 +1640,111 @@ class ClaudeCodeEngine:
         total_cache = 0
         total_cost = 0.0
 
+        combined_raw: list[dict[str, Any]] = []
+        known_claude_sids: set[str] = set()
+        proj_root: Path | None = None
+        if self._claude_projects_dir.is_dir():
+            try:
+                proj_root = self._claude_projects_dir.resolve()
+            except OSError:
+                proj_root = None
+
+        webui_summaries = self._load_webui_session_summaries()
         with self._lock:
             busy_set = set(self._busy_sessions)
-            combined_raw: list[dict[str, Any]] = []
-            known_claude_sids: set[str] = set()
-            for p in self.chats_dir.glob("claude_*.json"):
-                try:
-                    raw = json.loads(p.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                if not isinstance(raw, dict):
-                    continue
-                csid = str(raw.get("claudeSessionId") or "").strip()
-                if csid:
-                    known_claude_sids.add(csid)
-                jp_str = str(raw.get("jsonlPath") or "")
-                if jp_str and self._is_safe_cli_jsonl(Path(jp_str)):
-                    jp = Path(jp_str)
+            cli_cache_snap = dict(self._cli_meta_cache)
+        cli_cache_updates: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
+
+        for raw in webui_summaries:
+            csid = str(raw.get("claudeSessionId") or "").strip()
+            if csid:
+                known_claude_sids.add(csid)
+            jp_str = str(raw.get("jsonlPath") or "")
+            if jp_str and proj_root is not None:
+                jp = Path(jp_str)
+                if self._is_safe_cli_jsonl(jp, proj_root=proj_root):
                     try:
                         st = jp.stat()
-                        cached = self._cli_meta_cache.get(jp_str)
+                        cache_key = os.path.normcase(str(jp.resolve()))
+                        cached = cli_cache_snap.get(cache_key)
                         if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
                             live_cli = cached[2]
                         else:
-                            live_cli = _parse_cli_jsonl_summary(jp)
-                            self._cli_meta_cache[jp_str] = (st.st_mtime_ns, st.st_size, live_cli)
+                            live_cli = _parse_cli_jsonl_summary(jp, st=st)
+                            cli_cache_updates[cache_key] = (st.st_mtime_ns, st.st_size, live_cli)
                         if live_cli:
                             raw = dict(raw)
                             if (live_cli.get("updatedAt") or "") > (raw.get("updatedAt") or ""):
                                 raw["updatedAt"] = live_cli["updatedAt"]
                             if live_cli.get("lastUsage"):
                                 raw["lastUsage"] = live_cli["lastUsage"]
-                            raw["messageCount"] = max(len(raw.get("messages") or []), int(live_cli.get("messageCount") or 0))
+                            raw["messageCount"] = max(int(raw.get("messageCount") or 0), int(live_cli.get("messageCount") or 0))
                     except OSError:
                         pass
-                combined_raw.append(raw)
+            combined_raw.append(raw)
 
-            for native in self._scan_native_cli_sessions_locked(known_claude_sids):
-                combined_raw.append(native)
+        if cli_cache_updates:
+            with self._lock:
+                self._cli_meta_cache.update(cli_cache_updates)
 
-            for raw in combined_raw:
-                sid = str(raw.get("sessionId") or "")
-                if not sid:
-                    continue
-                meta = sessions_store.get_meta(sid) if sessions_store is not None else {}
-                is_archived = bool(meta.get("archived", False))
-                is_pinned = bool(meta.get("pinned", False))
-                if is_archived:
-                    archived_count += 1
-                else:
-                    total_non_archived += 1
-                msgs = raw.get("messages") or []
-                msg_cnt = int(raw.get("messageCount") or len(msgs))
-                usage = raw.get("lastUsage") if isinstance(raw.get("lastUsage"), dict) else {}
-                in_tok = int(usage.get("input_tokens") or usage.get("inputTokens") or 0)
-                out_tok = int(usage.get("output_tokens") or usage.get("outputTokens") or 0)
-                cache_tok = int(usage.get("cache_read_input_tokens") or usage.get("cacheReadTokens") or 0)
-                cost_usd = float(raw.get("totalCostUsd") or 0.0)
-                if not is_archived:
-                    total_messages += msg_cnt
-                    total_in += in_tok
-                    total_out += out_tok
-                    total_cache += cache_tok
-                    total_cost += cost_usd
-                if is_archived and not include_archived:
-                    continue
-                title = str(raw.get("customTitle") or raw.get("title") or sid)
-                cwd = str(raw.get("cwd") or self.default_cwd)
-                ws_name = _workspace_label(cwd)
-                if q and q not in title.lower() and q not in sid.lower() and q not in cwd.lower() and q not in ws_name.lower():
-                    continue
-                model_key = str(raw.get("model") or "default")
-                m_label, m_color = _MODEL_META.get(model_key, (model_key, "#d97757"))
-                raw_items.append({
-                    "sessionId": sid,
-                    "title": title,
-                    "customTitle": str(raw.get("customTitle") or ""),
-                    "source": str(raw.get("source") or "webui"),
-                    "model": model_key,
-                    "modelLabel": m_label,
-                    "modelColor": m_color,
-                    "effort": str(raw.get("effort") or "default"),
-                    "permissionMode": str(raw.get("permissionMode") or "plan"),
-                    "cwd": cwd,
-                    "workspaceName": ws_name,
-                    "createdAt": str(raw.get("createdAt") or ""),
-                    "updatedAt": str(raw.get("updatedAt") or ""),
-                    "messageCount": msg_cnt,
-                    "pinned": is_pinned,
-                    "archived": is_archived,
-                    "costUsd": round(cost_usd, 6),
-                    "inputTokens": in_tok,
-                    "outputTokens": out_tok,
-                    "cacheReadTokens": cache_tok,
-                })
+        for native in self._scan_native_cli_sessions(known_claude_sids):
+            combined_raw.append(native)
+
+        for raw in combined_raw:
+            sid = str(raw.get("sessionId") or "")
+            if not sid:
+                continue
+            meta = sessions_store.get_meta(sid) if sessions_store is not None else {}
+            is_archived = bool(meta.get("archived", False))
+            is_pinned = bool(meta.get("pinned", False))
+            if is_archived:
+                archived_count += 1
+            else:
+                total_non_archived += 1
+            msgs = raw.get("messages") or []
+            msg_cnt = int(raw.get("messageCount") or len(msgs))
+            usage = raw.get("lastUsage") if isinstance(raw.get("lastUsage"), dict) else {}
+            in_tok = int(usage.get("input_tokens") or usage.get("inputTokens") or 0)
+            out_tok = int(usage.get("output_tokens") or usage.get("outputTokens") or 0)
+            cache_tok = int(usage.get("cache_read_input_tokens") or usage.get("cacheReadTokens") or 0)
+            cost_usd = float(raw.get("totalCostUsd") or 0.0)
+            if not is_archived:
+                total_messages += msg_cnt
+                total_in += in_tok
+                total_out += out_tok
+                total_cache += cache_tok
+                total_cost += cost_usd
+            if is_archived and not include_archived:
+                continue
+            title = str(raw.get("customTitle") or raw.get("title") or sid)
+            cwd = str(raw.get("cwd") or self.default_cwd)
+            ws_name = _workspace_label(cwd)
+            if q and q not in title.lower() and q not in sid.lower() and q not in cwd.lower() and q not in ws_name.lower():
+                continue
+            model_key = str(raw.get("model") or "default")
+            m_label, m_color = _MODEL_META.get(model_key, (model_key, "#d97757"))
+            raw_items.append({
+                "sessionId": sid,
+                "title": title,
+                "customTitle": str(raw.get("customTitle") or ""),
+                "source": str(raw.get("source") or "webui"),
+                "model": model_key,
+                "modelLabel": m_label,
+                "modelColor": m_color,
+                "effort": str(raw.get("effort") or "default"),
+                "permissionMode": str(raw.get("permissionMode") or "plan"),
+                "cwd": cwd,
+                "workspaceName": ws_name,
+                "createdAt": str(raw.get("createdAt") or ""),
+                "updatedAt": str(raw.get("updatedAt") or ""),
+                "messageCount": msg_cnt,
+                "pinned": is_pinned,
+                "archived": is_archived,
+                "costUsd": round(cost_usd, 6),
+                "inputTokens": in_tok,
+                "outputTokens": out_tok,
+                "cacheReadTokens": cache_tok,
+            })
 
         raw_items.sort(key=lambda x: x.get("updatedAt") or "", reverse=True)
         pinned = [s for s in raw_items if s.get("pinned")]
@@ -1609,6 +1911,7 @@ class ClaudeCodeEngine:
         self.cancel_turn(session_id)
         with self._lock:
             self._queues.pop(session_id, None)
+            self._interrupt_resume_sessions.discard(session_id)
             self._live_turns.pop(session_id, None)
             existing = self._read_session_locked(session_id)
             is_native = bool((existing and existing.get("source") == "cli") or session_id in self._cli_index)
@@ -1626,11 +1929,23 @@ class ClaudeCodeEngine:
         return {"ok": True, "sessionId": session_id}
 
     def build_config_options(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            prefs = self._effective_prefs_locked()
+            is_materialized = bool(session_id and self._read_session_locked(session_id) is not None)
         sess = self.get_session(session_id) if session_id else None
-        cur_model = str((sess or {}).get("model") or "default")
-        cur_effort = str((sess or {}).get("effort") or "default")
+        if sess is None:
+            cur_model = prefs["model"]
+            cur_effort = prefs["effort"]
+            cur_perm = prefs["permissionMode"]
+        elif not is_materialized and sess.get("source") == "cli":
+            cur_model = str(sess.get("model") or prefs["model"])
+            cur_effort = prefs["effort"]
+            cur_perm = prefs["permissionMode"]
+        else:
+            cur_model = str(sess.get("model") or prefs["model"])
+            cur_effort = str(sess.get("effort") or prefs["effort"])
+            cur_perm = str(sess.get("permissionMode") or prefs["permissionMode"])
         allowed_perms = _allowed_perm_modes()
-        cur_perm = str((sess or {}).get("permissionMode") or "plan")
         if cur_model not in _VALID_MODELS:
             cur_model = "default"
         if cur_effort not in _VALID_EFFORTS:
@@ -1671,10 +1986,13 @@ class ClaudeCodeEngine:
                 return {"ok": False, "error": "找不到該 Claude Code 對話"}
             if config_id == "model" and value in _VALID_MODELS:
                 sess["model"] = value
+                self._update_pref_locked(config_id, value)
             elif config_id == "effort" and value in _VALID_EFFORTS:
                 sess["effort"] = value
+                self._update_pref_locked(config_id, value)
             elif config_id == "permission_mode" and value in _allowed_perm_modes():
                 sess["permissionMode"] = value
+                self._update_pref_locked(config_id, value)
             sess["updatedAt"] = _now_iso()
             self._write_session_locked(sess)
         return {"ok": True, "configOptions": self.build_config_options(session_id)}
@@ -1787,7 +2105,7 @@ class ClaudeCodeEngine:
     def list_queue(self, session_id: str) -> list[dict[str, Any]]:
         with self._lock:
             return [
-                {"id": it["id"], "preview": it["preview"], "mode": "queue", "createdAt": it["createdAt"]}
+                {"id": it["id"], "preview": it["preview"], "mode": str(it.get("mode") or "queue"), "createdAt": it["createdAt"]}
                 for it in self._queues.get(session_id, [])
             ]
 
@@ -1809,6 +2127,69 @@ class ClaudeCodeEngine:
             return True, snap, removed_sid
         return False, [], ""
 
+    def promote_queued_item(self, item_id: str) -> tuple[bool, list[dict[str, Any]], str]:
+        target_sid = ""
+        snap: list[dict[str, Any]] = []
+        proc_to_kill: subprocess.Popen[str] | None = None
+        dispatch_item: dict[str, Any] | None = None
+        dispatch_cancel_ev: threading.Event | None = None
+        with self._lock:
+            for sid, q in self._queues.items():
+                for idx, it in enumerate(q):
+                    if it.get("id") == item_id:
+                        found = q.pop(idx)
+                        found["mode"] = "interrupt"
+                        target_sid = sid
+                        if sid in self._busy_sessions:
+                            q.insert(0, found)
+                            self._interrupt_resume_sessions.add(sid)
+                            ev = self._cancel_flags.get(sid)
+                            if ev is not None:
+                                ev.set()
+                            proc_to_kill = self._active_procs.get(sid)
+                        else:
+                            next_text = _extract_prompt_text(found.get("blocks") or [])
+                            sess = self._ensure_session_materialized_locked(sid)
+                            if next_text and sess is not None:
+                                self._interrupt_resume_sessions.discard(sid)
+                                self._busy_sessions.add(sid)
+                                dispatch_cancel_ev = threading.Event()
+                                self._cancel_flags[sid] = dispatch_cancel_ev
+                                dispatch_item = found
+                            else:
+                                q.insert(0, found)
+                        snap = self.list_queue(sid)
+                        break
+                if target_sid:
+                    break
+        if not target_sid:
+            return False, [], ""
+        if proc_to_kill is not None:
+            _terminate_proc_tree(proc_to_kill)
+        self._broadcast("queue_update", {"sessionId": target_sid, "queue": snap})
+        if dispatch_item is not None and dispatch_cancel_ev is not None:
+            next_blocks = dispatch_item.get("blocks") or []
+            next_text = _extract_prompt_text(next_blocks)
+            self._broadcast(
+                "interject_dispatched",
+                {
+                    "id": dispatch_item["id"],
+                    "mode": "interrupt",
+                    "sessionId": target_sid,
+                    "preview": dispatch_item["preview"],
+                    "prompt": next_blocks,
+                },
+            )
+            self._pool_changed()
+            t = threading.Thread(
+                target=self._run_turn_thread,
+                args=(target_sid, next_blocks, next_text, str(dispatch_item.get("cwd") or ""), dispatch_cancel_ev),
+                name=f"claude-turn-{target_sid[-6:]}",
+                daemon=True,
+            )
+            t.start()
+        return True, snap, target_sid
+
     def get_live_turn_snapshot(self, session_id: str) -> dict[str, Any] | None:
         with self._lock:
             lt = self._live_turns.get(session_id)
@@ -1823,10 +2204,14 @@ class ClaudeCodeEngine:
                 "startedAt": str(lt.get("startedAt") or ""),
             }
 
-    def cancel_turn(self, session_id: str) -> bool:
+    def cancel_turn(self, session_id: str, *, resume_queue: bool = False) -> bool:
         proc: subprocess.Popen[str] | None = None
         had_turn = False
         with self._lock:
+            if resume_queue:
+                self._interrupt_resume_sessions.add(session_id)
+            else:
+                self._interrupt_resume_sessions.discard(session_id)
             ev = self._cancel_flags.get(session_id)
             if ev is not None:
                 ev.set()
@@ -1846,10 +2231,18 @@ class ClaudeCodeEngine:
     # ------------------------------------------------------------------
     # Prompt Execution (Streaming NDJSON)
     # ------------------------------------------------------------------
-    def submit_prompt(self, session_id: str, blocks: list[dict[str, Any]], cwd: str = "") -> dict[str, Any]:
+    def submit_prompt(
+        self,
+        session_id: str,
+        blocks: list[dict[str, Any]],
+        cwd: str = "",
+        mode: str = "queue",
+    ) -> dict[str, Any]:
         prompt_text = _extract_prompt_text(blocks)
         if not prompt_text:
             raise ValueError("Empty prompt")
+        norm_mode = "interrupt" if str(mode or "").strip().lower() == "interrupt" else "queue"
+        proc_to_kill: subprocess.Popen[str] | None = None
 
         with self._lock:
             sess = self._ensure_session_materialized_locked(session_id)
@@ -1860,20 +2253,38 @@ class ClaudeCodeEngine:
                     "id": f"clq_{uuid.uuid4().hex[:8]}",
                     "blocks": blocks,
                     "cwd": cwd,
+                    "mode": norm_mode,
                     "preview": prompt_text[:80],
                     "createdAt": _now_iso(),
                 }
-                self._queues.setdefault(session_id, []).append(item)
+                q = self._queues.setdefault(session_id, [])
+                if norm_mode == "interrupt":
+                    q.insert(0, item)
+                    self._interrupt_resume_sessions.add(session_id)
+                    ev = self._cancel_flags.get(session_id)
+                    if ev is not None:
+                        ev.set()
+                    proc_to_kill = self._active_procs.get(session_id)
+                else:
+                    q.append(item)
                 snap = self.list_queue(session_id)
                 queued = True
             else:
                 queued = False
+                self._interrupt_resume_sessions.discard(session_id)
                 self._busy_sessions.add(session_id)
                 cancel_ev = threading.Event()
                 self._cancel_flags[session_id] = cancel_ev
         if queued:
+            if proc_to_kill is not None:
+                _terminate_proc_tree(proc_to_kill)
             self._broadcast("queue_update", {"sessionId": session_id, "queue": snap})
-            return {"status": "queued", "sessionId": session_id, "isClaude": True, "queue": snap}
+            return {
+                "status": "interrupting" if norm_mode == "interrupt" else "queued",
+                "sessionId": session_id,
+                "isClaude": True,
+                "queue": snap,
+            }
 
         self._pool_changed()
         t = threading.Thread(
@@ -2317,8 +2728,10 @@ class ClaudeCodeEngine:
                     if not error:
                         error = f"保存對話狀態失敗：{redact_secrets(str(wexc))}"
 
+            resume_after_interrupt = session_id in self._interrupt_resume_sessions
+            self._interrupt_resume_sessions.discard(session_id)
             q = self._queues.get(session_id)
-            if not interrupted and q and sess is not None:
+            if (not interrupted or resume_after_interrupt) and q and sess is not None:
                 next_item = q.pop(0)
                 queue_snap = self.list_queue(session_id)
                 next_cancel_ev = threading.Event()
@@ -2349,7 +2762,7 @@ class ClaudeCodeEngine:
                     "interject_dispatched",
                     {
                         "id": next_item["id"],
-                        "mode": "queue",
+                        "mode": str(next_item.get("mode") or "queue"),
                         "sessionId": session_id,
                         "preview": next_item["preview"],
                         "prompt": next_blocks,
