@@ -658,11 +658,21 @@ def _now_iso() -> str:
 
 
 def _build_claude_env(*, include_credentials: bool = True) -> dict[str, str]:
+    extra: dict[str, str] | None = None
+    if include_credentials:
+        extra = {}
+        for k in ("API_TIMEOUT_MS", "MCP_TOOL_TIMEOUT", "BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS"):
+            v = str(os.environ.get(k) or "").strip()
+            if v.isdigit() and int(v) > 0:
+                extra[k] = v
+        # Default API_TIMEOUT_MS to 30 min (1,800,000 ms) so waiting on long subagents does not time out at 600s
+        extra.setdefault("API_TIMEOUT_MS", "1800000")
     return build_safe_child_env(
         allow_agy=False,
         allow_gemini=False,
         allow_google=False,
         allow_anthropic=include_credentials,
+        extra_env=extra,
     )
 
 
@@ -829,6 +839,7 @@ class ClaudeCodeEngine:
         self.chats_dir.mkdir(parents=True, exist_ok=True)
         self._claude_projects_dir = Path(claude_projects_dir) if claude_projects_dir is not None else _default_claude_projects_dir()
         self._hidden_cli_path = self.chats_dir / "_hidden_cli.json"
+        self._prefs_path = self.chats_dir / "_prefs.json"
         self.default_cwd = default_cwd or str(Path.cwd())
         self._broadcast = broadcast_fn or (lambda _ev, _payload: None)
         self._pool_changed = pool_changed_fn or (lambda: None)
@@ -838,6 +849,7 @@ class ClaudeCodeEngine:
         self._active_procs: dict[str, subprocess.Popen[str]] = {}
         self._cancel_flags: dict[str, threading.Event] = {}
         self._queues: dict[str, list[dict[str, Any]]] = {}
+        self._interrupt_resume_sessions: set[str] = set()
         self._live_turns: dict[str, dict[str, Any]] = {}
         self._cli_meta_cache: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
         self._cli_analytics_cache: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
@@ -1223,6 +1235,59 @@ class ClaudeCodeEngine:
         item = self._cli_index.get(session_id)
         return dict(item) if item is not None else None
 
+    def _load_prefs_locked(self) -> dict[str, str]:
+        if not self._prefs_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self._prefs_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
+        except Exception:
+            pass
+        return {}
+
+    def _save_prefs_locked(self, prefs: dict[str, str]) -> None:
+        atomic_write_text(self._prefs_path, json.dumps(prefs, ensure_ascii=False, indent=2))
+
+    def _update_pref_locked(self, config_id: str, value: str) -> None:
+        prefs = self._load_prefs_locked()
+        changed = False
+        if config_id == "model" and value in _VALID_MODELS:
+            if prefs.get("model") != value:
+                prefs["model"] = value
+                changed = True
+        elif config_id == "effort" and value in _VALID_EFFORTS:
+            if prefs.get("effort") != value:
+                prefs["effort"] = value
+                changed = True
+        elif config_id == "permission_mode" and value in _allowed_perm_modes():
+            if prefs.get("permissionMode") != value:
+                prefs["permissionMode"] = value
+                changed = True
+        if changed:
+            try:
+                self._save_prefs_locked(prefs)
+            except OSError:
+                pass
+
+    def _effective_prefs_locked(self) -> dict[str, str]:
+        raw = self._load_prefs_locked()
+        model = raw.get("model", "default")
+        if model not in _VALID_MODELS:
+            model = "default"
+        effort = raw.get("effort", "default")
+        if effort not in _VALID_EFFORTS:
+            effort = "default"
+        perm = raw.get("permissionMode", "plan")
+        if perm not in _allowed_perm_modes():
+            perm = "plan"
+        return {"model": model, "effort": effort, "permissionMode": perm}
+
+    def set_default_config(self, config_id: str, value: str) -> dict[str, Any]:
+        with self._lock:
+            self._update_pref_locked(config_id, value)
+        return {"ok": True, "configOptions": self.build_config_options(None)}
+
     def _ensure_session_materialized_locked(self, session_id: str) -> dict[str, Any] | None:
         sess = self._read_session_locked(session_id)
         if sess is not None:
@@ -1230,6 +1295,7 @@ class ClaudeCodeEngine:
         native = self._find_native_cli_session_locked(session_id)
         if native is None:
             return None
+        prefs = self._effective_prefs_locked()
         sess = {
             "sessionId": native["sessionId"],
             "claudeSessionId": native["claudeSessionId"],
@@ -1240,8 +1306,8 @@ class ClaudeCodeEngine:
             "customTitle": native.get("customTitle") or "",
             "cwd": self._resolve_safe_cwd(str(native.get("cwd") or ""), strict=False),
             "model": native.get("model") or "default",
-            "effort": "default",
-            "permissionMode": "plan",
+            "effort": prefs["effort"],
+            "permissionMode": prefs["permissionMode"],
             "createdAt": native.get("createdAt") or _now_iso(),
             "updatedAt": native.get("updatedAt") or _now_iso(),
             "messages": [],
@@ -1254,7 +1320,9 @@ class ClaudeCodeEngine:
     def create_session(self, title: str = "", model: str = "", cwd: str = "") -> dict[str, Any]:
         sid = f"{CLAUDE_SESSION_PREFIX}{uuid.uuid4().hex[:12]}"
         now = _now_iso()
-        chosen_model = model.strip() if model and model.strip() in _VALID_MODELS else "default"
+        with self._lock:
+            prefs = self._effective_prefs_locked()
+        chosen_model = model.strip() if model and model.strip() in _VALID_MODELS else prefs["model"]
         chosen_cwd = self._resolve_safe_cwd(cwd, strict=bool(cwd and cwd.strip()))
         sess: dict[str, Any] = {
             "sessionId": sid,
@@ -1264,8 +1332,8 @@ class ClaudeCodeEngine:
             "customTitle": title.strip(),
             "cwd": chosen_cwd,
             "model": chosen_model,
-            "effort": "default",
-            "permissionMode": "plan",
+            "effort": prefs["effort"],
+            "permissionMode": prefs["permissionMode"],
             "createdAt": now,
             "updatedAt": now,
             "messages": [],
@@ -1609,6 +1677,7 @@ class ClaudeCodeEngine:
         self.cancel_turn(session_id)
         with self._lock:
             self._queues.pop(session_id, None)
+            self._interrupt_resume_sessions.discard(session_id)
             self._live_turns.pop(session_id, None)
             existing = self._read_session_locked(session_id)
             is_native = bool((existing and existing.get("source") == "cli") or session_id in self._cli_index)
@@ -1626,11 +1695,23 @@ class ClaudeCodeEngine:
         return {"ok": True, "sessionId": session_id}
 
     def build_config_options(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            prefs = self._effective_prefs_locked()
+            is_materialized = bool(session_id and self._read_session_locked(session_id) is not None)
         sess = self.get_session(session_id) if session_id else None
-        cur_model = str((sess or {}).get("model") or "default")
-        cur_effort = str((sess or {}).get("effort") or "default")
+        if sess is None:
+            cur_model = prefs["model"]
+            cur_effort = prefs["effort"]
+            cur_perm = prefs["permissionMode"]
+        elif not is_materialized and sess.get("source") == "cli":
+            cur_model = str(sess.get("model") or prefs["model"])
+            cur_effort = prefs["effort"]
+            cur_perm = prefs["permissionMode"]
+        else:
+            cur_model = str(sess.get("model") or prefs["model"])
+            cur_effort = str(sess.get("effort") or prefs["effort"])
+            cur_perm = str(sess.get("permissionMode") or prefs["permissionMode"])
         allowed_perms = _allowed_perm_modes()
-        cur_perm = str((sess or {}).get("permissionMode") or "plan")
         if cur_model not in _VALID_MODELS:
             cur_model = "default"
         if cur_effort not in _VALID_EFFORTS:
@@ -1671,10 +1752,13 @@ class ClaudeCodeEngine:
                 return {"ok": False, "error": "找不到該 Claude Code 對話"}
             if config_id == "model" and value in _VALID_MODELS:
                 sess["model"] = value
+                self._update_pref_locked(config_id, value)
             elif config_id == "effort" and value in _VALID_EFFORTS:
                 sess["effort"] = value
+                self._update_pref_locked(config_id, value)
             elif config_id == "permission_mode" and value in _allowed_perm_modes():
                 sess["permissionMode"] = value
+                self._update_pref_locked(config_id, value)
             sess["updatedAt"] = _now_iso()
             self._write_session_locked(sess)
         return {"ok": True, "configOptions": self.build_config_options(session_id)}
@@ -1787,7 +1871,7 @@ class ClaudeCodeEngine:
     def list_queue(self, session_id: str) -> list[dict[str, Any]]:
         with self._lock:
             return [
-                {"id": it["id"], "preview": it["preview"], "mode": "queue", "createdAt": it["createdAt"]}
+                {"id": it["id"], "preview": it["preview"], "mode": str(it.get("mode") or "queue"), "createdAt": it["createdAt"]}
                 for it in self._queues.get(session_id, [])
             ]
 
@@ -1809,6 +1893,69 @@ class ClaudeCodeEngine:
             return True, snap, removed_sid
         return False, [], ""
 
+    def promote_queued_item(self, item_id: str) -> tuple[bool, list[dict[str, Any]], str]:
+        target_sid = ""
+        snap: list[dict[str, Any]] = []
+        proc_to_kill: subprocess.Popen[str] | None = None
+        dispatch_item: dict[str, Any] | None = None
+        dispatch_cancel_ev: threading.Event | None = None
+        with self._lock:
+            for sid, q in self._queues.items():
+                for idx, it in enumerate(q):
+                    if it.get("id") == item_id:
+                        found = q.pop(idx)
+                        found["mode"] = "interrupt"
+                        target_sid = sid
+                        if sid in self._busy_sessions:
+                            q.insert(0, found)
+                            self._interrupt_resume_sessions.add(sid)
+                            ev = self._cancel_flags.get(sid)
+                            if ev is not None:
+                                ev.set()
+                            proc_to_kill = self._active_procs.get(sid)
+                        else:
+                            next_text = _extract_prompt_text(found.get("blocks") or [])
+                            sess = self._ensure_session_materialized_locked(sid)
+                            if next_text and sess is not None:
+                                self._interrupt_resume_sessions.discard(sid)
+                                self._busy_sessions.add(sid)
+                                dispatch_cancel_ev = threading.Event()
+                                self._cancel_flags[sid] = dispatch_cancel_ev
+                                dispatch_item = found
+                            else:
+                                q.insert(0, found)
+                        snap = self.list_queue(sid)
+                        break
+                if target_sid:
+                    break
+        if not target_sid:
+            return False, [], ""
+        if proc_to_kill is not None:
+            _terminate_proc_tree(proc_to_kill)
+        self._broadcast("queue_update", {"sessionId": target_sid, "queue": snap})
+        if dispatch_item is not None and dispatch_cancel_ev is not None:
+            next_blocks = dispatch_item.get("blocks") or []
+            next_text = _extract_prompt_text(next_blocks)
+            self._broadcast(
+                "interject_dispatched",
+                {
+                    "id": dispatch_item["id"],
+                    "mode": "interrupt",
+                    "sessionId": target_sid,
+                    "preview": dispatch_item["preview"],
+                    "prompt": next_blocks,
+                },
+            )
+            self._pool_changed()
+            t = threading.Thread(
+                target=self._run_turn_thread,
+                args=(target_sid, next_blocks, next_text, str(dispatch_item.get("cwd") or ""), dispatch_cancel_ev),
+                name=f"claude-turn-{target_sid[-6:]}",
+                daemon=True,
+            )
+            t.start()
+        return True, snap, target_sid
+
     def get_live_turn_snapshot(self, session_id: str) -> dict[str, Any] | None:
         with self._lock:
             lt = self._live_turns.get(session_id)
@@ -1823,10 +1970,14 @@ class ClaudeCodeEngine:
                 "startedAt": str(lt.get("startedAt") or ""),
             }
 
-    def cancel_turn(self, session_id: str) -> bool:
+    def cancel_turn(self, session_id: str, *, resume_queue: bool = False) -> bool:
         proc: subprocess.Popen[str] | None = None
         had_turn = False
         with self._lock:
+            if resume_queue:
+                self._interrupt_resume_sessions.add(session_id)
+            else:
+                self._interrupt_resume_sessions.discard(session_id)
             ev = self._cancel_flags.get(session_id)
             if ev is not None:
                 ev.set()
@@ -1846,10 +1997,18 @@ class ClaudeCodeEngine:
     # ------------------------------------------------------------------
     # Prompt Execution (Streaming NDJSON)
     # ------------------------------------------------------------------
-    def submit_prompt(self, session_id: str, blocks: list[dict[str, Any]], cwd: str = "") -> dict[str, Any]:
+    def submit_prompt(
+        self,
+        session_id: str,
+        blocks: list[dict[str, Any]],
+        cwd: str = "",
+        mode: str = "queue",
+    ) -> dict[str, Any]:
         prompt_text = _extract_prompt_text(blocks)
         if not prompt_text:
             raise ValueError("Empty prompt")
+        norm_mode = "interrupt" if str(mode or "").strip().lower() == "interrupt" else "queue"
+        proc_to_kill: subprocess.Popen[str] | None = None
 
         with self._lock:
             sess = self._ensure_session_materialized_locked(session_id)
@@ -1860,20 +2019,38 @@ class ClaudeCodeEngine:
                     "id": f"clq_{uuid.uuid4().hex[:8]}",
                     "blocks": blocks,
                     "cwd": cwd,
+                    "mode": norm_mode,
                     "preview": prompt_text[:80],
                     "createdAt": _now_iso(),
                 }
-                self._queues.setdefault(session_id, []).append(item)
+                q = self._queues.setdefault(session_id, [])
+                if norm_mode == "interrupt":
+                    q.insert(0, item)
+                    self._interrupt_resume_sessions.add(session_id)
+                    ev = self._cancel_flags.get(session_id)
+                    if ev is not None:
+                        ev.set()
+                    proc_to_kill = self._active_procs.get(session_id)
+                else:
+                    q.append(item)
                 snap = self.list_queue(session_id)
                 queued = True
             else:
                 queued = False
+                self._interrupt_resume_sessions.discard(session_id)
                 self._busy_sessions.add(session_id)
                 cancel_ev = threading.Event()
                 self._cancel_flags[session_id] = cancel_ev
         if queued:
+            if proc_to_kill is not None:
+                _terminate_proc_tree(proc_to_kill)
             self._broadcast("queue_update", {"sessionId": session_id, "queue": snap})
-            return {"status": "queued", "sessionId": session_id, "isClaude": True, "queue": snap}
+            return {
+                "status": "interrupting" if norm_mode == "interrupt" else "queued",
+                "sessionId": session_id,
+                "isClaude": True,
+                "queue": snap,
+            }
 
         self._pool_changed()
         t = threading.Thread(
@@ -2317,8 +2494,10 @@ class ClaudeCodeEngine:
                     if not error:
                         error = f"保存對話狀態失敗：{redact_secrets(str(wexc))}"
 
+            resume_after_interrupt = session_id in self._interrupt_resume_sessions
+            self._interrupt_resume_sessions.discard(session_id)
             q = self._queues.get(session_id)
-            if not interrupted and q and sess is not None:
+            if (not interrupted or resume_after_interrupt) and q and sess is not None:
                 next_item = q.pop(0)
                 queue_snap = self.list_queue(session_id)
                 next_cancel_ev = threading.Event()
@@ -2349,7 +2528,7 @@ class ClaudeCodeEngine:
                     "interject_dispatched",
                     {
                         "id": next_item["id"],
-                        "mode": "queue",
+                        "mode": str(next_item.get("mode") or "queue"),
                         "sessionId": session_id,
                         "preview": next_item["preview"],
                         "prompt": next_blocks,
