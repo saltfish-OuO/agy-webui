@@ -41,7 +41,7 @@ function table(head,rows){
 }
 const metric=(title,value,note,color)=>tone(div("at-metric",sm(title),el("strong","",value),sm(note)),color);
 const inRange=(r,start,end)=>r.t>=start && r.t<end;
-const engines=[["","全部引擎"],["agy","AGY"],["codex","Codex"],["strata","本地 Strata"]];
+const engines=[["","全部引擎"],["agy","AGY"],["codex","Codex"],["claude","Claude Code"],["strata","本地 Strata"]];
 const modes=[["reset","重置週期"],["week","每週（週一至日）"],["day","每日"]];
 const compare=(a,b)=>b.total-a.total;
 

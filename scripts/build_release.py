@@ -14,7 +14,7 @@ NAME = "AGY-WebUI-0.15.0"
 GROUPS = {
     "": "README.md README.zh-TW.md LICENSE THIRD_PARTY.md SECURITY.md CHANGELOG.md DAILY_GUIDE.md UPGRADE_V014.md start_webui.bat upgrade_v014.bat start_webui.sh",
     "app": "__init__.py agent_history.py library.py attachments.py atlas.py briefings.py btw.py capabilities.py delivery.py desktop.py emojis.py insights.py legacy_pins.py local_transport.py mobile.py review.py restart.py server.py session_meta.py session_usage.py upgrade.py web_search_free.py workspaces.py requirements-mobile.txt",
-    "app/providers": "__init__.py acp_client.py media.py native_codex.py quota.py sequence.py sessions_index.py strata.py turn_timing.py usage.py",
+    "app/providers": "__init__.py acp_client.py media.py native_claude.py native_codex.py quota.py sequence.py sessions_index.py strata.py turn_timing.py usage.py",
     "web": "index.html preview-frame.html app.css atlas.css briefings.css daily.css insights.css monitor.css ux.css",
     "web/vendor/katex": "LICENSE katex.min.css katex.js",
     "web/vendor/katex/fonts": "KaTeX_AMS-Regular.woff2 KaTeX_Caligraphic-Bold.woff2 KaTeX_Caligraphic-Regular.woff2 KaTeX_Fraktur-Bold.woff2 KaTeX_Fraktur-Regular.woff2 KaTeX_Main-Bold.woff2 KaTeX_Main-BoldItalic.woff2 KaTeX_Main-Italic.woff2 KaTeX_Main-Regular.woff2 KaTeX_Math-BoldItalic.woff2 KaTeX_Math-Italic.woff2 KaTeX_SansSerif-Bold.woff2 KaTeX_SansSerif-Italic.woff2 KaTeX_SansSerif-Regular.woff2 KaTeX_Script-Regular.woff2 KaTeX_Size1-Regular.woff2 KaTeX_Size2-Regular.woff2 KaTeX_Size3-Regular.woff2 KaTeX_Size4-Regular.woff2 KaTeX_Typewriter-Regular.woff2",

@@ -201,7 +201,7 @@ export async function openBriefings(){
   }
   async function audit(){
     const c=await apiGet("/api/system/capabilities");
-    const names={agyCli:"AGY CLI",codexCli:"Codex CLI",localLlm:"本地模型連線",rg:"檔案搜尋 rg",ffmpeg:"FFmpeg"};
+    const names={agyCli:"AGY CLI",codexCli:"Codex CLI",claudeCli:"Claude Code CLI",localLlm:"本地模型連線",rg:"檔案搜尋 rg",ffmpeg:"FFmpeg"};
     const lines=Object.entries(c.tools).map(([k,ok])=>(names[k]||k)+" · "+(ok?"可用":"未偵測到"));
     lines.push("受管 CLI · "+c.processes.filter(p=>p.alive).length+" 個在線","目前工作 · "+c.activity.jobs.length+" 組","排程 · "+state.jobs.filter(j=>j.enabled).length+" 筆啟用");
     const text="工作台檢查 · "+date(Date.now()/1000)+"\n\n"+lines.join("\n");

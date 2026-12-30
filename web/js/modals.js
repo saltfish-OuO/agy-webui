@@ -46,6 +46,7 @@ export function openNewChatModal(defaultCwd = "", preferred = "agy") {
           <div class="engine-grid">
             <button type="button" class="engine-pick selected" data-eng="agy"><strong>AGY</strong><small>Gemini / Claude</small></button>
             <button type="button" class="engine-pick" data-eng="codex"><strong>Codex</strong><small>本機 CLI</small></button>
+            <button type="button" class="engine-pick" data-eng="claude"><strong>Claude</strong><small>Claude Code CLI</small></button>
             <button type="button" class="engine-pick" data-eng="strata"><strong>🏠 本地模型</strong><small>Local Model · 0 額度</small></button>
           </div>
           <div>

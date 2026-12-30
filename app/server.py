@@ -35,6 +35,7 @@ from app.desktop import account_console, open_workspace
 from app import session_usage, insights, attachments, library
 from app.delivery import Delivery
 from app.providers.acp_client import AcpPool, _build_cmd
+from app.providers.native_claude import NativeClaudeEngine, find_claude_binary
 from app.providers.native_codex import ACCESS, access_option
 from app.review import explain_request
 from app.btw import run_btw_explain, run_btw_verify
@@ -123,6 +124,7 @@ BRIEFINGS = Briefings(DATA_DIR)
 ATLAS = Atlas(DATA_DIR)
 ACP_POOL = AcpPool()
 STRATA = StrataProvider(DATA_DIR, api_key=os.environ.pop("AGY_LOCAL_LLM_API_KEY", ""))
+CLAUDE = NativeClaudeEngine(DATA_DIR)
 DISPATCH_LOG: list[dict[str, Any]] = []
 
 
@@ -147,7 +149,7 @@ _REMOVING = set()  # protected by inbox().changed
 
 
 def _key(prov, sid):
-    if prov not in ("agy", "codex", "strata") or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", sid):
+    if prov not in ("agy", "codex", "claude", "strata") or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", sid):
         raise ValueError("對話識別碼錯誤")
     return f"{prov}:{sid}"
 
@@ -171,6 +173,10 @@ def _stream(key, payload, stopping):
             if ev["type"] not in ("done", "error") and stopping():
                 yield {"type": "done", "stopReason": "cancelled"}
                 return
+            yield ev
+        return
+    if prov == "claude":
+        for ev in CLAUDE.stream_chat(sid, cwd, text, images, stopping):
             yield ev
         return
 
@@ -253,6 +259,7 @@ def _grouped_sessions() -> dict[str, Any]:
     raw_sessions = (
         list_agy_sessions(default_cwd, keep("agy"))
         + list_codex_sessions(default_cwd, keep("codex"))
+        + CLAUDE.list_sessions(default_cwd, keep("claude"))
         + STRATA.list_sessions()
     )
 
@@ -535,6 +542,7 @@ class Handler(BaseHTTPRequestHandler):
                     acp_pool=ACP_POOL,
                     activity=inbox().activity(),
                     build_cmd_fn=_build_cmd,
+                    claude_available=bool(find_claude_binary()),
                 ))
                 return
             if p == "/api/health":
@@ -580,6 +588,8 @@ class Handler(BaseHTTPRequestHandler):
                                   "fiveH","fiveHResetAt","week","weekResetAt") if k in quota}
                         quota["account"] = "Codex"
                     self._send_json({"ok": True, **quota})
+                elif prov == "claude":
+                    self._send_json({"ok": True, **CLAUDE.get_quota(force=q1("force") == "1")})
                 elif prov == "strata":
                     self._send_json({"ok": True, **get_strata_quota(STRATA)})
                 else:
@@ -609,7 +619,9 @@ class Handler(BaseHTTPRequestHandler):
                             prov, sid, q1("around"), q1("end"), q1("image"), q1("view"))})
                         return
                     limit = int(q1("limit", "36") or "36")
-                    revision = history_revision(prov, sid, STRATA) if not q1("before") and limit == 36 else ""
+                    def _rev() -> str:
+                        return CLAUDE.history_revision(sid) if prov == "claude" else history_revision(prov, sid, STRATA)
+                    revision = _rev() if not q1("before") and limit == 36 else ""
                     unchanged = bool(revision and revision == q1("revision"))
                     if unchanged:
                         msgs = []
@@ -617,6 +629,8 @@ class Handler(BaseHTTPRequestHandler):
                         msgs, stats = read_agy_history(sid, limit=limit, before=q1("before"))
                     elif prov == "codex":
                         msgs, stats = read_codex_history(sid, limit=limit, before=q1("before"))
+                    elif prov == "claude":
+                        msgs, stats = CLAUDE.read_history(sid, limit=limit, before=q1("before"))
                     elif prov == "strata":
                         msgs = STRATA.get_history(sid)
                         stats = {"model": (msgs[-1].get("model") if msgs else None) or "local:strata"}
@@ -625,10 +639,13 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         msgs = []
                     cwd = WS_MGR.get_session_cwd(prov, sid, q1("cwd"))
-                    if revision and not unchanged and history_revision(prov, sid, STRATA) != revision:
+                    if revision and not unchanged and _rev() != revision:
                         revision = ""
-                    existing = ACP_POOL._procs.get((prov, sid))
-                    cfg = existing.config_options if existing else []
+                    if prov == "claude":
+                        cfg = CLAUDE.build_config_options(sid)
+                    else:
+                        existing = ACP_POOL._procs.get((prov, sid))
+                        cfg = existing.config_options if existing else []
                     if prov == "codex" and existing and (not existing._alive or Path(existing.cwd) != Path(cwd)):
                         cfg = []
                     if prov == "codex" and not cfg:
@@ -820,6 +837,15 @@ class Handler(BaseHTTPRequestHandler):
                     WS_MGR.bind_home(prov, rec["id"], home, project)
                     self._send_json({"ok": True, "session": dict(rec, project=project, hasHome=True), "configOptions": []})
                     return
+                if prov == "claude":
+                    rec = CLAUDE.create_session(cwd, str(body.get("title") or "新對話 (CLAUDE)"))
+                    WS_MGR.bind_home(prov, rec["id"], home, project)
+                    self._send_json({
+                        "ok": True,
+                        "session": dict(rec, project=project, hasHome=True),
+                        "configOptions": CLAUDE.build_config_options(rec["id"]),
+                    })
+                    return
                 tmp_key = f"new_{time.time_ns()}"
                 proc = ACP_POOL.get(prov, tmp_key)
                 info = proc.open_session(cwd, "")
@@ -867,7 +893,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("正在移除此對話")
                     cwd = "" if action in ("meta", "cancel", "permission", "explain_permission", "resume", "clear", "withdraw", "promote", "draft", "discard_draft") else WS_MGR.get_session_cwd(prov, sid, str(body.get("cwd") or ""))
                     if action == "forward":
-                        if not self._local_confirmation() or prov not in ("agy","codex"):
+                        if not self._local_confirmation() or prov not in ("agy","codex","claude"):
                             raise ValueError("請在桌面選擇可讀取工作區的引擎")
                         path = WS_MGR.save_forward(cwd,body.get("text"))
                         self._send_json({"ok":True,"path":str(path)})
@@ -891,11 +917,21 @@ class Handler(BaseHTTPRequestHandler):
                         if prov == "strata":
                             self._send_json({"ok": True, "configOptions": []})
                             return
+                        if prov == "claude":
+                            self._send_json({"ok": True, "sessionId": sid, "configOptions": CLAUDE.build_config_options(sid)})
+                            return
                         info = _worker(prov, sid, cwd).open_session(cwd, sid)
                         self._send_json({"ok": True, "sessionId": info["sessionId"], "configOptions": info.get("configOptions") or []})
                         return
                     if action == "config":
                         option, value = str(body.get("configId") or ""), str(body.get("value") or "")
+                        if prov == "claude":
+                            if option == "permission_mode" and value == "bypassPermissions":
+                                if body.get("confirmFull") is not True or not self._local_confirmation():
+                                    raise ValueError("請從本機工作台確認略過全部權限檢查（bypassPermissions）")
+                            opts = CLAUDE.set_config(sid, option, value, cwd=cwd)
+                            self._send_json({"ok": True, "configOptions": opts})
+                            return
                         agy_access = option == "agy_access"
                         if agy_access and (prov != "agy" or value not in ("ask", "full", "full_saved")):
                             raise ValueError("無效的 AGY 放行設定")
@@ -999,6 +1035,8 @@ class Handler(BaseHTTPRequestHandler):
                         WS_MGR.remove_home(prov, sid, qs["home"][0])
                     if prov == "strata":
                         STRATA.delete_session(sid)
+                    elif prov == "claude":
+                        CLAUDE.delete_session(sid)
                     elif prov == "agy" and purge:
                         delete_agy_session(sid)
                     library.remove_session_pins(DATA_DIR, key)

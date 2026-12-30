@@ -141,6 +141,7 @@ export async function openSettingsModal() {
     const items = [
       ["AGY CLI", cap.tools?.agyCli],
       ["Codex CLI", cap.tools?.codexCli],
+      ["Claude Code CLI", cap.tools?.claudeCli],
       ["本地模型服務", cap.tools?.localLlm],
       ["ripgrep (rg)", cap.tools?.rg],
       ["FFmpeg 影音工具", cap.tools?.ffmpeg],

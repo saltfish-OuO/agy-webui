@@ -41,7 +41,7 @@ export function updateTopbar() {
   }
 
   badge.className = `engine-badge ${s.provider}`;
-  badge.textContent = s.provider === "codex" ? "Codex" : s.provider === "strata" ? "本地模型" : "AGY";
+  badge.textContent = s.provider === "codex" ? "Codex" : s.provider === "claude" ? "Claude" : s.provider === "strata" ? "本地模型" : "AGY";
   $("chatTitle").textContent = s.title || s.id;
   $("chatCwdBtn").textContent = document.documentElement.classList.contains("private") ? "" : s.cwd || state.activeWsCwd || "--";
 
@@ -105,13 +105,16 @@ export function updateTopbar() {
       if (run.configuring) return;
       const auto = autoOptions.get(sel.selectedOptions[0]);
       const rememberFull = auto === "full_saved" || (access && sel.value === "full_saved");
-      const full = !!auto || (access && ["full","full_saved"].includes(sel.value));
+      const claudeBypass = s.provider === "claude" && opt.id === "permission_mode" && sel.value === "bypassPermissions";
+      const full = !!auto || (access && ["full","full_saved"].includes(sel.value)) || claudeBypass;
       const scope = rememberFull
         ? "將記住這串對話與工作區，重啟工作台後仍會生效。切換至其他權限即可取消記住。"
         : "只套用到這次工作台服務結束或手動切回為止。";
       const warning = agyMode
         ? "將這串 AGY 對話改為全部放行？\n自動允許工具的單次請求，可能讀寫檔案、執行指令或連網。保留引擎原本的模式與限制。\n"
-        : "將這串 Codex 對話改為全部放行？\n可在工作區外讀寫檔案、執行指令及連網，通常不再逐筆詢問。\n";
+        : claudeBypass
+          ? "將這串 Claude Code 對話改為略過全部權限檢查（bypassPermissions）？\n工具與命令將不再詢問直接執行，請確認環境安全。\n"
+          : "將這串 Codex 對話改為全部放行？\n可在工作區外讀寫檔案、執行指令及連網，通常不再逐筆詢問。\n";
       if (full && !confirm(warning + scope)) {
         sel.selectedIndex = prior;
         return;

@@ -120,7 +120,7 @@ class WorkspaceManager:
 
     def _seed_rules(self, folder: Path, provider: str = "") -> None:
         names = ("AGENTS.md", "GEMINI.md") if not provider else (
-            "GEMINI.md" if provider == "agy" else "AGENTS.md",
+            "GEMINI.md" if provider == "agy" else ("CLAUDE.md" if provider == "claude" else "AGENTS.md"),
         )
         for name in names:
             try:
@@ -130,7 +130,7 @@ class WorkspaceManager:
                 continue
 
     def new_home(self, provider: str) -> Path:
-        if provider not in ("agy", "codex", "strata"):
+        if provider not in ("agy", "codex", "claude", "strata"):
             raise ValueError("未知引擎")
         if _is_link(self.managed_root):
             raise ValueError("工作區根目錄不可為連結")

@@ -14,6 +14,7 @@ def detect_capabilities(
     acp_pool: Any,
     activity: dict[str, Any],
     build_cmd_fn: Any,
+    claude_available: bool = False,
 ) -> dict[str, Any]:
     def _has_cli(prov: str) -> bool:
         try:
@@ -41,6 +42,7 @@ def detect_capabilities(
         "tools": {
             "agyCli": _has_cli("agy"),
             "codexCli": _has_cli("codex"),
+            "claudeCli": bool(claude_available),
             "localLlm": bool(st.get("online")),
             "rg": bool(shutil.which("rg")),
             "ffmpeg": bool(shutil.which("ffmpeg")),

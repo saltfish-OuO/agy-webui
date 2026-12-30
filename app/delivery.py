@@ -445,7 +445,7 @@ class Delivery:
                 # Same commit as the terminal state. No session, message, path or prompt.
                 provider = key.partition(":")[0]
                 self.db.execute("INSERT INTO usage_ledger VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (time.time_ns(), provider if provider in ("agy","codex","strata") else "other",
+                    (time.time_ns(), provider if provider in ("agy","codex","claude","strata") else "other",
                      status, elapsed, reports,
                      counters.get("inputTokens"), counters.get("cachedTokens"),
                      counters.get("outputTokens"), counters.get("ctxUsed"), counters.get("ctxMax"),

@@ -168,6 +168,7 @@ function identity(s) {
   const name = String(opt?.currentValue || state.statsMap.get(key)?.model || s.model || "");
   if (s.provider === "strata") return ["本地模型", "#2dd4bf"];
   if (s.provider === "codex") return [name && name !== "Codex" ? name : "Codex", "#55e2a1"];
+  if (s.provider === "claude") return [name && name !== "Claude" ? name : "Claude", "#d97757"];
   if (/claude|sonnet|opus|haiku/i.test(name)) return ["Claude", "#ff9439"];
   if (/neon|\b4n\b/i.test(name)) return ["4N · Neon", "#bf7aff"];
   if (/hydrogen|\b4h\b/i.test(name)) return ["4H · Hydrogen", "#45c9ff"];
@@ -188,7 +189,7 @@ export function updateCard(s) {
   const run = getRun(key);
   const [name, color] = identity(s);
   if (sessKey(state.activeSession) === key) {
-    $("deskTitle").textContent = "⚡ " + ({agy:"AGY", codex:"Codex", strata:"本地模型"}[s.provider]) + " 工作台";
+    $("deskTitle").textContent = "⚡ " + ({agy:"AGY", codex:"Codex", claude:"Claude", strata:"本地模型"}[s.provider]) + " 工作台";
     const stText = sessionStatus("", run).replace(/^ · /,"");
     $("deskState").textContent = run.streaming ? "思考執行中…" : (stText || "待命中");
     $("deskState").classList.toggle("busy", !!run.streaming);
@@ -487,6 +488,14 @@ function renderQuotaCard(provider, d) {
     `;
     return;
   }
+  if (provider === "claude") {
+    $("quotaRefreshBtn").title = "重新偵測本機 Claude Code CLI 狀態";
+    body.innerHTML = `
+      <div>狀態：${d.available ? "🟢 Claude Code CLI 可用" : "🔴 未偵測到 claude CLI"}</div>
+      <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">版本：${escHtml(d.version || "--")}</div>
+    `;
+    return;
+  }
   const codex = provider === "codex";
   const pools = codex ? [["Codex",d]] : [["Gemini Models",d.gemini],["Claude & GPT",d.claude]];
   if (!codex && !d.updatedAt && pools.every(([,p])=>p?.fiveH==null && p?.week==null)) {
@@ -546,7 +555,7 @@ export function initQuotaControls() {
     if (provider) (await import("./insights.js")).openAnalytics(provider);
   };
   function pollQuota() {
-    if (lastQuotaProvider === "strata" || document.hidden || quotaPending) return;
+    if (lastQuotaProvider === "strata" || lastQuotaProvider === "claude" || document.hidden || quotaPending) return;
     if (!lastQuotaData) {
       if (Date.now()-lastRead >= 60000) refreshQuota(lastQuotaProvider);
       return;
@@ -626,7 +635,7 @@ export async function refreshQuota(provider, reuse = false, force = false) {
   $("quotaRefreshBtn").setAttribute("aria-busy", "true");
   const changed = lastQuotaProvider !== provider;
   lastQuotaProvider = provider || "agy";
-  $("accountBtn").hidden = lastQuotaProvider === "strata";
+  $("accountBtn").hidden = ["strata", "claude"].includes(lastQuotaProvider);
   if (changed || !lastQuotaData) {
     lastQuotaData = null;
     showAccount(lastQuotaProvider === "strata" ? "本地模型" : lastQuotaProvider.toUpperCase());
